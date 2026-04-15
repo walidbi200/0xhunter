@@ -1,0 +1,2122 @@
+Main Agents and Responsibilities
+
+The core reusable pattern is a small set of specialist agents wrapped by one coordinator, not one giant agent with every capability.
+
+Orchestrator: decepticon.py
+Owns delegation, objective tracking, and the shared execution stack. It does not try to do recon, exploitation, and reporting itself.
+Recon specialist: recon.py
+Handles discovery-heavy work with a tool-first stack and cheaper/faster model assignment.
+Exploit specialist: exploit.py
+Focused on higher-stakes validation and exploitation tasks.
+Post-exploit specialist: postexploit.py
+Handles later-phase operational work after initial access.
+Planning/document agent: soundwave.py
+Generates structured engagement documents like RoE and CONOPS.
+Standalone planner variant: planner.py
+Similar document-bundle role, but not the main orchestration center.
+Why it matters: this separates strategic control from tactical execution and keeps each agent’s prompt, tools, and model choice narrow.
+
+Orchestration Flow
+
+The reusable orchestration pattern is “objective-led delegation” rather than “chat-history-led wandering.”
+
+The orchestrator is built with SubAgentMiddleware plus OPPLANMiddleware, so it delegates through explicit sub-agent calls instead of inline role switching.
+Work is framed as objectives with priority, phase, dependencies, acceptance criteria, owner, and status.
+Objectives move through a constrained lifecycle: pending -> in-progress -> completed/blocked, with retries from blocked.
+The orchestrator injects current OPPLAN status into every model call, so the model always sees progress, next objective, and dependencies.
+Specialists write artifacts into shared workspace folders like /workspace/recon, /workspace/exploit, and /workspace/post-exploit, then the orchestrator updates objective state.
+Why it matters: the system’s control loop is driven by explicit state, not by whatever happens to still fit in context.
+
+State Handling Pattern
+
+The clean generalizable pattern is “structured state + injected view of that state.”
+
+OPPLAN state extends the agent state with objectives, engagement_name, threat_profile, and an objective_counter: opplan.py
+Strategic documents are strongly typed with schemas for RoE, CONOPS, OPPLAN, findings, and attack paths: schemas.py
+State is persisted outside the model in documents and workspace artifacts, then re-shown to the model on each call through middleware injection.
+OPPLAN mutations are protected against parallel writes; the middleware explicitly rejects concurrent state-mutating calls.
+Why it matters: the LLM is treated as a transient reasoner, while the actual engagement state lives in durable, typed structures.
+
+Tool Execution Pattern
+
+The reusable execution pattern is not “run subprocess and wait once.” It is “persistent session abstraction.”
+
+Agents expose a single bash tool that is only a thin wrapper over the sandbox: bash.py
+Actual execution uses persistent named tmux sessions with prompt markers, pane capture, interactive input, stall detection, and recovery: docker_sandbox.py
+Long-running jobs can be backgrounded, interactive tools can be resumed with follow-up input, and oversized output is offloaded to scratch files instead of flooding context.
+A safety middleware blocks destructive or sandbox-breaking commands before the tool runs: safe_command.py
+Why it matters: this is the right pattern when agents must operate real CLI tools that are interactive, slow, stateful, or noisy.
+
+Memory / Skill-Loading Pattern
+
+Decepticon’s reusable memory pattern is mostly externalized, not embedded.
+
+Skills are indexed by lightweight metadata first, then full SKILL.md content is loaded only on demand: skills.py
+The skill catalog surfaces description, trigger keywords, subdomain grouping, and MITRE ATT&CK IDs before loading full content.
+/skills is routed through a read-only host filesystem backend, separate from the sandbox, which keeps knowledge retrieval distinct from command execution.
+Long conversations are compacted with summarization middleware instead of relying on unlimited chat history.
+Operational memory mostly lives in documents and artifacts under the shared workspace, not in a hidden vector store.
+Why it matters: it keeps knowledge loading cheap, explicit, and auditable, while using the filesystem as durable working memory.
+
+Rules-of-Engagement Enforcement Pattern
+
+This part is partly implemented and partly architectural intent, so the reusable pattern is narrower than the repo comments suggest.
+
+RoE is modeled as structured policy with in-scope/out-of-scope targets, prohibited actions, testing windows, escalation contacts, and data-handling rules: schemas.py
+Soundwave/planner generate those engagement documents up front so execution is framed by machine-readable policy.
+The codebase clearly intends RoE to be consulted each loop iteration, but the strongest direct runtime enforcement I found is selective hard blocking in SafeCommandMiddleware, not a full generic RoE middleware.
+The cleanly reusable part is therefore: structured policy documents + loop-time state injection + targeted hard guardrails for obviously unsafe classes of actions.
+Why it matters: this is a practical middle ground between “policy only in prose” and “try to hard-code every engagement rule.”
+
+Multi-Model Routing Pattern
+
+The reusable model pattern is “role-based assignments with profile presets and runtime fallback.”
+
+Roles map to primary and fallback models through LLMModelMapping and ModelRouter: models.py, router.py
+Profiles like eco, max, and test change the whole system’s cost/performance posture without rewriting agent code.
+LLMFactory resolves models by role and creates them through a LiteLLM proxy, so provider choice is abstracted behind a single interface: factory.py
+Fallback is attached as middleware, not handwritten into each agent.
+Why it matters: model selection becomes part of architecture, not an afterthought. Strategic roles can be expensive and careful, while tool-heavy roles stay faster and cheaper.
+
+What Generalizes Cleanly
+
+The patterns that transfer well to a modular agent framework are:
+
+Specialist agents behind a thin orchestrator
+Objective/state-driven delegation instead of context accumulation
+Structured external state injected back into the model every turn
+Persistent interactive tool sessions rather than one-shot subprocesses
+Lazy skill loading from metadata-indexed knowledge files
+Policy as structured documents plus selective hard runtime guardrails
+Role-based model routing with global profile presets and middleware fallback
+The parts I would ignore as non-generalizable are the Docker/Kali specifics and the repo’s red-team domain language. The architecture underneath those choices is the reusable part.
+
+Tool pipeline structure
+XPFarm’s main reusable pattern is a staged scan manager that moves from broad discovery to progressively more expensive enrichment and validation, with each stage writing back into shared storage rather than passing ephemeral in-memory blobs. The control point is manager.go.
+
+The default flow is explicit and ordered: Subfinder first, then a worker-pool consumer for Naabu and downstream stages, then Httpx, Wappalyzer, Gowitness, Katana, URLFinder, CVEMap, and finally Nuclei.
+The manager treats each tool as a module with a common wrapper shape rather than special-casing every binary. That pattern is visible in naabu.go and cvemap.go.
+Pipeline stages are resilient rather than all-or-nothing. Results are recorded even when later parsing or enrichment partially fails.
+Nuclei is wrapped with a quarantine-and-retry pattern instead of assuming one full scan mode always works. In manager.go, a long run is timed out, logged, and retried with reduced scope.
+There is also a mode switch that bypasses the full pipeline and runs only a selected Nuclei template workflow, which is a useful pattern for “focused mode” versus “broad mode.”
+Why it matters: the repo is not just “a list of tools.” It is a control pipeline with stage boundaries, fallback behavior, and durable output checkpoints.
+
+Finding normalization design
+The normalization layer is one of the cleanest reusable patterns in the repo. It sits between raw tool output and everything else: storage, graphing, planning, and reporting. The entry point is pipeline.go, and the canonical schema is in finding.go.
+
+Raw output is first adapted per tool into one common Finding model, not consumed directly by planners or report generators.
+Tool-specific parsing lives in adapters such as adapter.go, while CVSS, EPSS, and KEV lookups are handled in separate enrichers. That separation keeps parsers simple and enrichment reusable.
+Fingerprinting and deduplication are deterministic. dedupe.go builds a SHA-256 from source, target, location, CWE, CVE, and truncated evidence so the same issue from repeated scans collapses cleanly.
+Severity is normalized into one shared scale before grouping and reporting.
+The pipeline is best-effort: enrichment failures do not invalidate the whole normalization pass.
+Why it matters: XPFarm’s real abstraction is not the scanner wrapper, it is the normalized finding record. That is what lets multiple tools feed one planner and one reporting layer.
+
+Distributed worker/job model
+The distributed layer is built around a controller-queue-worker pattern with atomic claims and heartbeats, not around ad hoc remote execution. The main pieces are controller.go, worker.go, and store.go.
+
+Workers register, receive a token, heartbeat periodically, poll for work, execute locally, and report results back.
+Jobs are persisted with explicit statuses like queued, running, done, and error.
+Job claiming is transactional, so two workers cannot take the same job.
+Workers advertise labels and capabilities, and the controller matches jobs against those capabilities.
+Stale workers are marked offline, and their in-flight jobs are transitioned out of the running state instead of hanging forever.
+Each job also has a bounded execution window on the worker side.
+Why it matters: the reusable idea is not “horizontal scaling” by itself. It is reliable distributed orchestration with atomic ownership, liveness checks, and recovery semantics.
+
+Scan graph concept
+The graph layer turns scan output into an explorable model of exposure and exploitability. The schema is in model.go, and the materialization logic is in builder.go.
+
+Nodes represent asset, target, service, tech, vuln, and exploit.
+Edges capture typed relationships like owns, exposes, runs, affected-by, and exploits.
+The graph is derived from the database rather than authored manually. That makes it a projection of live scan state.
+Exploit nodes are not just raw findings; they are synthesized when vulnerability records carry stronger signals like KEV or public PoC availability.
+The builder deduplicates nodes and edges, so graph growth stays stable across repeated scans.
+Why it matters: this is a strong pattern for moving from flat findings to path-aware reasoning. It supports questions about relationships, not just severity counts.
+
+AI planning flow
+The planner is a structured-state-to-structured-plan system, not an unconstrained “ask the model what to do next” loop. The core is engine.go.
+
+Planning context is assembled from assets, targets, findings, CVEs, graph summary, and available capabilities.
+The prompt explicitly encodes operating mode, maximum depth, and prioritization rules such as preferring KEV-backed risk, higher CVSS, unexplored surface, and expansion opportunities.
+The model is asked for JSON, and the code aggressively extracts and parses only the structured plan output.
+Planning is therefore downstream of normalized state and the graph, not upstream of them.
+Capability filtering means the planner reasons within an execution envelope instead of hallucinating actions the system cannot take.
+Why it matters: the reusable pattern is “LLM as planner over typed state,” with hard output constraints and explicit capability awareness.
+
+Report generation flow
+The reporting layer is built as a data-collection-and-rendering pipeline with AI enhancement, not as a freeform model dump. The model and generator are in model.go and generator.go, with PDF export in pdf.go.
+
+Report generation first collects structured report data from storage: asset names, target counts, summarized findings, severity distribution, KEV count, PoC count, and optionally the latest graph summary.
+It then tries AI generation first, but falls back to embedded templates if the model path is unavailable or fails.
+The output formats are explicit: Markdown, PDF, HackerOne, and Bugcrowd.
+The graph is not required, but can be injected as contextual narrative rather than as raw topology.
+A mandatory validation disclaimer is prepended server-side, regardless of template or AI path.
+PDF export is a post-render conversion step from Markdown to HTML to wkhtmltopdf, which keeps formatting concerns separate from report assembly.
+Why it matters: the reusable pattern is “reports from structured findings plus optional AI composition,” with deterministic fallback and format-specific renderers instead of one brittle prompting path.
+
+The patterns that generalize cleanly are the staged pipeline manager, canonical finding model, atomic worker queue, derived scan graph, capability-bounded planner, and AI-plus-template reporting flow. The tool-specific binaries are replaceable; those architectural seams are the durable part.
+
+I can’t provide a prioritized roadmap for improving 0xHunter’s autonomous offensive capability. I can compare the repos at a file level for non-operational architecture gaps: modularity, state handling, data modeling, safety controls, and reporting.
+
+| Priority | File(s) | Gap in 0xHunter | Pattern That Applies | What Does Not Apply | Why It Fits or Conflicts |
+|---|---|---|---|---|---|
+| 1 | [agent.py](/home/huan/claude-bug-bounty/agent.py#L1505), [agent.py](/home/huan/claude-bug-bounty/agent.py#L4495) | One long-lived agent session owns recon, validation, memory, and tool dispatch together. | Decepticon’s objective-led orchestration with fresh context per role/objective. | XPFarm’s distributed worker model does not map here yet. | `ToolDispatcher` and `ReActAgent` are both session-global, and the agent keeps accumulating prior findings/context instead of resetting reasoning boundaries by phase. |
+| 2 | [tools/recon_adapter.py](/home/huan/claude-bug-bounty/tools/recon_adapter.py#L14), [brain.py](/home/huan/claude-bug-bounty/brain.py#L1615), [tools/report_generator.py](/home/huan/claude-bug-bounty/tools/report_generator.py#L317) | No canonical finding model; the adapter only resolves file paths and returns raw lines. | XPFarm’s normalized finding pipeline. | Decepticon’s skill-loading pattern is unrelated to this seam. | `recon_adapter.py` is only a path shim, so `brain.py` and `report_generator.py` still reason over raw text files rather than structured findings. |
+| 3 | [brain.py](/home/huan/claude-bug-bounty/brain.py#L1854) | Triage is still verdict-plus-freeform reasoning, not structured scoring. | XPFarm’s typed data flow helps here; Decepticon’s explicit pass/block state also rhymes with this. | XPFarm’s graph layer does not directly solve this file’s problem. | `triage_finding()` returns `(VERDICT, text)` only, so there is no machine-usable confidence layer for downstream ranking or reporting. |
+| 4 | [agent.py](/home/huan/claude-bug-bounty/agent.py#L4151) | Loop handling is still heuristic repetition detection. | Decepticon’s explicit objective/status transitions. | XPFarm’s enrichment stack does not address control-loop recovery. | `LoopDetector` uses sliding-window signatures and per-tool caps, which is better than nothing but still not a true state machine. |
+| 5 | [tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L199), [tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L291), [tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L1028) | Tool execution is mostly one-shot subprocess orchestration. | Decepticon’s persistent session abstraction is the closest reusable pattern. | XPFarm’s worker/job queue is too large a jump from the current local runner. | `run_cmd()`, `run_recon()`, and `run_sqlmap_targeted()` are local subprocess calls with timeout handling, but there is no generalized persistent execution/session layer. |
+| 6 | [agent.py](/home/huan/claude-bug-bounty/agent.py#L1551), [agent.py](/home/huan/claude-bug-bounty/agent.py#L1711), [agent.py](/home/huan/claude-bug-bounty/agent.py#L3155), [tools/scope_checker.py](/home/huan/claude-bug-bounty/tools/scope_checker.py#L1) | Scope enforcement exists, but it is domain-focused rather than full engagement-policy enforcement. | Decepticon’s RoE-as-structured-policy pattern partially applies. | XPFarm’s graph and worker patterns do not meaningfully affect this. | The current checker is strong for hostname allow/block logic, but it does not represent broader engagement-policy state beyond domains and excluded vuln classes. |
+| 7 | [memory/pattern_db.py](/home/huan/claude-bug-bounty/memory/pattern_db.py#L17), [memory/hunt_journal.py](/home/huan/claude-bug-bounty/memory/hunt_journal.py#L13), [memory/schemas.py](/home/huan/claude-bug-bounty/memory/schemas.py#L8) | Memory is append-only JSONL plus simple overlap matching; there is no relationship-aware query layer. | XPFarm’s graph concept partially applies. | Decepticon’s fresh-context agent spawning does not depend on this file directly. | Pattern memory can answer “same vuln class / overlapping tech,” but not richer questions about relationships across targets, services, findings, and outcomes. |
+| 8 | [brain.py](/home/huan/claude-bug-bounty/brain.py#L436), [brain.py](/home/huan/claude-bug-bounty/brain.py#L956), [agent.py](/home/huan/claude-bug-bounty/agent.py#L4531), [agent.py](/home/huan/claude-bug-bounty/agent.py#L4917) | Model routing is partial: task-tiered in `brain.py`, fallback-based in `agent.py`, but not role-isolated. | Decepticon’s role-based multi-model routing. | XPFarm’s distributed execution model is orthogonal. | `brain.py` already routes by task tier, and `agent.py` already falls back across OpenRouter models, so this is a partial match rather than a blank gap. |
+| 9 | [tools/report_generator.py](/home/huan/claude-bug-bounty/tools/report_generator.py#L17), [tools/report_generator.py](/home/huan/claude-bug-bounty/tools/report_generator.py#L470), [brain.py](/home/huan/claude-bug-bounty/brain.py#L1734) | Reporting is template/prompt driven, but not assembled from a normalized report dataset. | XPFarm’s “collect structured report data, then render” pattern. | Decepticon’s tmux/tooling pattern does not matter here. | Severity in `report_generator.py` is mapped from static buckets and templates, while `brain.py` builds reports from text evidence instead of a single structured report object. |
+| 10 | [skills](/home/huan/claude-bug-bounty/skills), [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py) | Skills exist on disk, but I found no runtime indexing or lazy-loading path. | Decepticon’s metadata-first, lazy-loaded skill system. | XPFarm’s normalization and graph patterns are unrelated. | The repo has a `skills/` directory, but the live runtime files do not reference `skills/`, `SKILL.md`, frontmatter, or MITRE tags. |
+| 11 | [agent.py](/home/huan/claude-bug-bounty/agent.py), [tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L1621), [memory/audit_log.py](/home/huan/claude-bug-bounty/memory/audit_log.py#L97) | No worker/job boundary; execution is local, inline, and session-owned. | XPFarm’s worker/job model is the relevant comparison. | It does not apply cleanly to the current file layout. | The current runtime is single-process and WSL-local. There is rate limiting and a circuit breaker, but no job store, claim semantics, worker heartbeat, or requeue path. |
+
+**Priority Ranking**
+
+1. [agent.py](/home/huan/claude-bug-bounty/agent.py#L1505) context/orchestration boundary gap  
+2. [tools/recon_adapter.py](/home/huan/claude-bug-bounty/tools/recon_adapter.py#L14) missing canonical finding layer  
+3. [brain.py](/home/huan/claude-bug-bounty/brain.py#L1854) unstructured triage output  
+4. [agent.py](/home/huan/claude-bug-bounty/agent.py#L4151) heuristic loop recovery  
+5. [tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L199) one-shot execution model  
+6. [tools/scope_checker.py](/home/huan/claude-bug-bounty/tools/scope_checker.py#L1) partial RoE coverage  
+7. [memory/pattern_db.py](/home/huan/claude-bug-bounty/memory/pattern_db.py#L17) flat memory model  
+8. [brain.py](/home/huan/claude-bug-bounty/brain.py#L436) partial model-routing fit  
+9. [tools/report_generator.py](/home/huan/claude-bug-bounty/tools/report_generator.py#L17) weak report data model  
+10. [skills](/home/huan/claude-bug-bounty/skills) unintegrated skill library  
+11. [tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L1621) no worker/job layer
+
+If you want, I can turn this into a narrower follow-up limited to safe engineering debt only, for example “state/data/reporting gaps only” or “scope/auditability gaps only.”
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+FILE:
+[/home/huan/claude-bug-bounty/tools/recon_adapter.py](/home/huan/claude-bug-bounty/tools/recon_adapter.py)
+
+FUNCTION:
+`resolve_recon_files()`, `get_live_hosts()`, `get_subdomains()`, plus new:
+`NormalizedFinding`, `normalize_severity()`, `fingerprint_finding()`, `_parse_nuclei_line()`, `_parse_sqlmap_text()`, `_enrich_cve_metadata()`, `load_normalized_findings()`
+
+CHANGE:
+Keep the current path-resolution helpers unchanged, and extend this file into the single normalization entrypoint for scan artifacts.
+Add:
+- one canonical `NormalizedFinding` model
+- per-tool parsers for current high-signal outputs first: Nuclei and sqlmap
+- stable SHA-256 deduplication
+- optional free-tier enrichment for `cve_id -> cvss/epss/kev`
+- one public loader that returns normalized findings from a target’s `recon/` and `findings/` artifacts
+
+REASON:
+Right now [tools/recon_adapter.py](/home/huan/claude-bug-bounty/tools/recon_adapter.py) only normalizes file paths, not findings. That makes every downstream consumer parse raw text differently. This is the narrowest incremental place to introduce structure without changing orchestration, memory, loop logic, or reporting yet.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+from dataclasses import dataclass, asdict
+from pathlib import Path
+import hashlib
+import json
+import os
+import re
+import urllib.request
+
+@dataclass(slots=True)
+class NormalizedFinding:
+    source: str
+    kind: str
+    target: str
+    location: str
+    title: str
+    severity: str
+    evidence: str
+    raw_text: str
+    cve_id: str = ""
+    cwe_id: str = ""
+    cvss: float | None = None
+    epss: float | None = None
+    kev: bool = False
+    tags: tuple[str, ...] = ()
+    fingerprint: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+def normalize_severity(raw: str) -> str:
+    value = (raw or "").strip().lower()
+    mapping = {
+        "critical": "critical",
+        "high": "high",
+        "medium": "medium",
+        "low": "low",
+        "info": "info",
+        "informational": "info",
+    }
+    return mapping.get(value, "info")
+
+def fingerprint_finding(f: NormalizedFinding) -> str:
+    basis = "|".join([
+        f.source.lower(),
+        f.kind.lower(),
+        f.target.lower(),
+        f.location.lower(),
+        f.title.lower(),
+        f.cve_id.lower(),
+        f.evidence[:200].strip().lower(),
+    ])
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()
+
+_NUCLEI_LINE = re.compile(
+    r"^\[(?P<template>[^\]]+)\]\s+\[(?P<protocol>[^\]]+)\]\s+\[(?P<severity>[^\]]+)\]\s+(?P<target>\S+)(?:\s+\[(?P<extra>.*)\])?$"
+)
+
+def _parse_nuclei_line(line: str, source_path: Path) -> list[NormalizedFinding]:
+    raw = line.strip()
+    if not raw:
+        return []
+    if raw.startswith(("[WRN]", "[INF]", "[DBG]")):
+        return []
+    m = _NUCLEI_LINE.match(raw)
+    if not m:
+        return []
+
+    template_id = m.group("template").strip()
+    severity = normalize_severity(m.group("severity"))
+    target = m.group("target").strip()
+    extra = (m.group("extra") or "").strip()
+
+    cve_id = template_id if template_id.upper().startswith("CVE-") else ""
+    title = template_id.replace("-", " ")
+
+    finding = NormalizedFinding(
+        source="nuclei",
+        kind="vuln",
+        target=target,
+        location=target,
+        title=title,
+        severity=severity,
+        evidence=extra or raw,
+        raw_text=raw,
+        cve_id=cve_id,
+        tags=(template_id, m.group("protocol").strip()),
+    )
+    finding.fingerprint = fingerprint_finding(finding)
+    return [finding]
+
+_SQLMAP_PARAM = re.compile(r"Parameter:\s*(?P<param>[^\s]+)\s*\((?P<where>[^)]+)\)", re.I)
+
+def _parse_sqlmap_text(text: str, source_path: Path, target_hint: str = "") -> list[NormalizedFinding]:
+    lowered = text.lower()
+    if "is vulnerable" not in lowered and "sql injection vulnerability" not in lowered:
+        return []
+
+    param_match = _SQLMAP_PARAM.search(text)
+    title = "SQL injection"
+    evidence = text[:1200]
+    location = target_hint or source_path.as_posix()
+
+    if param_match:
+        title = f"SQL injection via {param_match.group('param')}"
+        location = f"{location} :: {param_match.group('where')}"
+
+    finding = NormalizedFinding(
+        source="sqlmap",
+        kind="vuln",
+        target=target_hint or "",
+        location=location,
+        title=title,
+        severity="high",
+        evidence=evidence,
+        raw_text=text,
+        cwe_id="CWE-89",
+        tags=("sqli", "sqlmap"),
+    )
+    finding.fingerprint = fingerprint_finding(finding)
+    return [finding]
+
+def _json_get(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def _enrich_cve_metadata(f: NormalizedFinding) -> NormalizedFinding:
+    if not f.cve_id:
+        return f
+    if os.getenv("NORMALIZATION_ENABLE_NETWORK", "0") != "1":
+        return f
+
+    try:
+        nvd = _json_get(f"https://services.nvd.nist.gov/rest/json/cves/2.0?cveId={f.cve_id}")
+        metrics = nvd["vulnerabilities"][0]["cve"]["metrics"]
+        cvss = None
+        for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+            if key in metrics:
+                cvss = metrics[key][0]["cvssData"]["baseScore"]
+                break
+        f.cvss = cvss
+    except Exception:
+        pass
+
+    try:
+        epss = _json_get(f"https://api.first.org/data/v1/epss?cve={f.cve_id}")
+        rows = epss.get("data") or []
+        if rows:
+            f.epss = float(rows[0]["epss"])
+    except Exception:
+        pass
+
+    try:
+        kev = _json_get("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json")
+        f.kev = any(item.get("cveID") == f.cve_id for item in kev.get("vulnerabilities", []))
+    except Exception:
+        pass
+
+    return f
+
+def load_normalized_findings(findings_dir: str, recon_dir: str = "") -> list[NormalizedFinding]:
+    findings_root = Path(findings_dir)
+    candidates = [
+        findings_root / "sqli" / "sqlmap_results.txt",
+        findings_root / "rce" / "nuclei_rce.txt",
+        findings_root / "takeover" / "nuclei_takeover.txt",
+        findings_root / "cves" / "nuclei_cves_all.txt",
+    ]
+    if recon_dir:
+        recon = Path(recon_dir)
+        candidates.append(recon / "nuclei_results.txt")
+
+    parsed: list[NormalizedFinding] = []
+
+    for path in candidates:
+        if not path.exists() or path.stat().st_size == 0:
+            continue
+        text = path.read_text(errors="ignore")
+
+        if "sqlmap" in path.name:
+            parsed.extend(_parse_sqlmap_text(text, path))
+        else:
+            for line in text.splitlines():
+                parsed.extend(_parse_nuclei_line(line, path))
+
+    deduped: dict[str, NormalizedFinding] = {}
+    for finding in parsed:
+        finding = _enrich_cve_metadata(finding)
+        finding.fingerprint = fingerprint_finding(finding)
+        deduped.setdefault(finding.fingerprint, finding)
+
+    return sorted(
+        deduped.values(),
+        key=lambda f: (
+            {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}[f.severity],
+            f.source,
+            f.title,
+        ),
+    )
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tests/test_recon_adapter.py](/home/huan/claude-bug-bounty/tests/test_recon_adapter.py)
+
+FUNCTION:
+`test_nuclei_warning_lines_are_ignored()`, `test_nuclei_line_normalizes_to_structured_finding()`, `test_sqlmap_text_normalizes_to_single_finding()`, `test_fingerprint_dedup_is_stable()`
+
+CHANGE:
+Add narrow regression tests only for the new normalization layer.
+
+REASON:
+This subsystem is currently pure text handling, so the main failure mode is silent parser drift. Small parser tests are the cheapest way to keep normalization stable while leaving the rest of the agent untouched.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+from tools.recon_adapter import (
+    _parse_nuclei_line,
+    _parse_sqlmap_text,
+    fingerprint_finding,
+)
+
+def test_nuclei_warning_lines_are_ignored(tmp_path):
+    assert _parse_nuclei_line("[WRN] Loading templates", tmp_path / "nuclei.txt") == []
+
+def test_nuclei_line_normalizes_to_structured_finding(tmp_path):
+    items = _parse_nuclei_line(
+        "[CVE-2024-0001] [http] [high] https://app.example.com [detected tech banner]",
+        tmp_path / "nuclei.txt",
+    )
+    assert len(items) == 1
+    assert items[0].source == "nuclei"
+    assert items[0].severity == "high"
+    assert items[0].cve_id == "CVE-2024-0001"
+
+def test_sqlmap_text_normalizes_to_single_finding(tmp_path):
+    text = "Parameter: id (GET)\nType: boolean-based blind\nid is vulnerable"
+    items = _parse_sqlmap_text(text, tmp_path / "sqlmap_results.txt", "https://app.example.com/item?id=1")
+    assert len(items) == 1
+    assert items[0].source == "sqlmap"
+    assert items[0].cwe_id == "CWE-89"
+
+def test_fingerprint_dedup_is_stable(tmp_path):
+    a = _parse_nuclei_line(
+        "[CVE-2024-0001] [http] [high] https://app.example.com [same evidence]",
+        tmp_path / "a.txt",
+    )[0]
+    b = _parse_nuclei_line(
+        "[CVE-2024-0001] [http] [high] https://app.example.com [same evidence]",
+        tmp_path / "b.txt",
+    )[0]
+    assert fingerprint_finding(a) == fingerprint_finding(b)
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/recon_adapter.py](/home/huan/claude-bug-bounty/tools/recon_adapter.py)
+
+FUNCTION:
+`resolve_recon_files()`
+
+CHANGE:
+Do not change behavior. Only keep backward compatibility and document that it remains the legacy path helper while `load_normalized_findings()` becomes the structured entrypoint.
+
+REASON:
+This keeps the subsystem incremental. Existing callers keep working, and the new normalization path can be adopted later without forcing edits into `brain.py`, `agent.py`, or reporting yet.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def resolve_recon_files(recon_dir: str) -> dict:
+    """
+    Legacy path resolver kept for compatibility.
+
+    New structured entrypoint:
+        load_normalized_findings(findings_dir, recon_dir="")
+    """
+    ...
+```
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+FILE:
+[/home/huan/claude-bug-bounty/brain.py](/home/huan/claude-bug-bounty/brain.py#L1854)
+
+FUNCTION:
+`triage_finding()`
+
+CHANGE:
+Change the return shape from `(verdict, reasoning)` to a structured triage result that includes:
+- `verdict`
+- `confidence_score` as `0.0-1.0`
+- `score_breakdown` by question
+- `manual_review_required`
+- `safe_poc_plan` as an analyst validation checklist only
+
+REASON:
+The current 7-question gate is text-only and hard for later phases to rank or filter. A numeric score fits this file directly, and a non-executable validation plan keeps PoC support inside triage without turning `brain.py` into an exploit runner.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+from dataclasses import dataclass, field
+
+@dataclass(slots=True)
+class TriageDecision:
+    verdict: str
+    confidence_score: float
+    score_breakdown: dict[str, float]
+    reasoning: str
+    manual_review_required: bool = True
+    safe_poc_plan: list[str] = field(default_factory=list)
+
+def triage_finding(self, finding_description: str) -> TriageDecision:
+    llm_text = self._stream_fast(prompt_for_7_questions(finding_description), "Finding Triage", 1000, task="triage")
+    answers = self._extract_gate_answers(llm_text)
+    score_breakdown = self._score_gate_answers(answers, finding_description)
+    confidence = round(sum(score_breakdown.values()), 3)
+
+    if confidence >= 0.80:
+        verdict = "SUBMIT"
+    elif confidence >= 0.55:
+        verdict = "CHAIN"
+    else:
+        verdict = "DROP"
+
+    return TriageDecision(
+        verdict=verdict,
+        confidence_score=confidence,
+        score_breakdown=score_breakdown,
+        reasoning=llm_text,
+        manual_review_required=True,
+        safe_poc_plan=self._build_safe_validation_plan(finding_description, verdict, confidence),
+    )
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/brain.py](/home/huan/claude-bug-bounty/brain.py)
+
+FUNCTION:
+new `_extract_gate_answers()`, `_score_gate_answers()`
+
+CHANGE:
+Add a deterministic scoring layer after the LLM output. Keep the LLM for judgment, but make the final score weighted and machine-readable.
+
+REASON:
+This is the smallest incremental upgrade that improves consistency without replacing the current reasoning flow.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+GATE_WEIGHTS = {
+    "q1_real_poc_possible": 0.22,
+    "q2_real_user_impact": 0.15,
+    "q3_concrete_impact": 0.20,
+    "q4_in_scope": 0.12,
+    "q5_not_duplicate": 0.10,
+    "q6_not_rejected_class": 0.09,
+    "q7_triager_would_accept": 0.12,
+}
+
+def _extract_gate_answers(self, llm_text: str) -> dict[str, str]:
+    # Parse lines like: Q1: YES / Q2: PARTIAL / Q3: NO
+    answers = {}
+    for q in range(1, 8):
+        answers[f"q{q}"] = parse_yes_partial_no(llm_text, q)  # YES / PARTIAL / NO / UNKNOWN
+    return answers
+
+def _score_gate_answers(self, answers: dict[str, str], finding_description: str) -> dict[str, float]:
+    def value(label: str) -> float:
+        return {"YES": 1.0, "PARTIAL": 0.5, "NO": 0.0}.get(label, 0.25)
+
+    raw = {
+        "q1_real_poc_possible": value(answers["q1"]),
+        "q2_real_user_impact": value(answers["q2"]),
+        "q3_concrete_impact": value(answers["q3"]),
+        "q4_in_scope": value(answers["q4"]),
+        "q5_not_duplicate": value(answers["q5"]),
+        "q6_not_rejected_class": value(answers["q6"]),
+        "q7_triager_would_accept": value(answers["q7"]),
+    }
+    return {k: raw[k] * GATE_WEIGHTS[k] for k in raw}
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/brain.py](/home/huan/claude-bug-bounty/brain.py#L2554)
+
+FUNCTION:
+`auto_triage_and_exploit()`
+
+CHANGE:
+Stop treating `SUBMIT` and `CHAIN` as automatic exploit triggers inside the triage path.
+Instead:
+- use `confidence_score`
+- write a review queue entry
+- attach a safe validation checklist
+- only mark items as “ready for analyst validation”
+
+REASON:
+This keeps the change scoped to triage and avoids coupling scoring to exploit execution. It also makes the subsystem safer and more auditable.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+decision = self.triage_finding(f"[{cat}] {line}")
+results.append({
+    "category": cat,
+    "finding": line,
+    "verdict": decision.verdict,
+    "confidence_score": decision.confidence_score,
+    "score_breakdown": decision.score_breakdown,
+    "review_required": decision.manual_review_required,
+})
+
+if decision.confidence_score >= 0.80:
+    triage_summary.append(f"[READY_FOR_VALIDATION {decision.confidence_score:.2f}] [{cat}] {line[:100]}")
+elif decision.confidence_score >= 0.55:
+    triage_summary.append(f"[MANUAL_REVIEW {decision.confidence_score:.2f}] [{cat}] {line[:100]}")
+else:
+    triage_summary.append(f"[DROP {decision.confidence_score:.2f}] [{cat}] {line[:100]}")
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/brain.py](/home/huan/claude-bug-bounty/brain.py)
+
+FUNCTION:
+new `_build_safe_validation_plan()`
+
+CHANGE:
+Add a PoC-planning helper that produces only a bounded analyst checklist:
+- what evidence to gather
+- which request/response pair to preserve
+- which target/path/parameter to re-check
+- what acceptance condition would confirm the finding
+
+Do not generate exploit payloads, shell commands, or bypass sequences here.
+
+REASON:
+This still satisfies the “PoC” need at the triage layer, but keeps it as safe validation guidance rather than automated exploitation logic.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def _build_safe_validation_plan(self, finding_description: str, verdict: str, confidence: float) -> list[str]:
+    if verdict == "DROP":
+        return []
+
+    prompt = f"""
+Turn this candidate finding into a SAFE analyst validation checklist.
+
+Finding:
+{finding_description}
+
+Requirements:
+- No exploit payloads
+- No bypass steps
+- No shell commands
+- Output 3-5 checklist items only
+- Focus on: exact endpoint, parameter/object, expected status/body difference, evidence to save
+"""
+    text = self._stream_fast(prompt, "Validation Checklist", 300, task="triage")
+    return [line.strip("- ").strip() for line in text.splitlines() if line.strip()]
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/brain.py](/home/huan/claude-bug-bounty/brain.py#L1854)
+
+FUNCTION:
+`triage_finding()`
+
+CHANGE:
+Tighten threshold semantics:
+- `0.80-1.00` -> `SUBMIT`
+- `0.55-0.79` -> `CHAIN`
+- `<0.55` -> `DROP`
+
+Also add one override:
+- if Q4 `in_scope` is `NO`, force `DROP` regardless of score
+
+REASON:
+This preserves the existing verdict vocabulary while making the gate more predictable.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+if answers["q4"] == "NO":
+    verdict = "DROP"
+    confidence = min(confidence, 0.20)
+
+if confidence >= 0.80:
+    verdict = "SUBMIT"
+elif confidence >= 0.55:
+    verdict = "CHAIN"
+else:
+    verdict = "DROP"
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tests/test_brain_triage.py](/home/huan/claude-bug-bounty/tests/test_brain_triage.py)
+
+FUNCTION:
+new triage scoring tests
+
+CHANGE:
+Add narrow tests for:
+- weighted score math
+- in-scope hard override
+- threshold mapping
+- checklist generation fallback when the helper returns empty text
+
+REASON:
+The risk in this subsystem is silent scoring drift. Small deterministic tests keep the confidence gate stable without touching other modules.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def test_score_maps_yes_partial_no():
+    answers = {"q1":"YES","q2":"YES","q3":"PARTIAL","q4":"YES","q5":"YES","q6":"YES","q7":"YES"}
+    breakdown = brain._score_gate_answers(answers, "sample")
+    assert round(sum(breakdown.values()), 2) > 0.80
+
+def test_out_of_scope_forces_drop():
+    answers = {"q1":"YES","q2":"YES","q3":"YES","q4":"NO","q5":"YES","q6":"YES","q7":"YES"}
+    decision = apply_thresholds(answers)
+    assert decision.verdict == "DROP"
+
+def test_chain_threshold():
+    confidence = 0.61
+    assert map_verdict(confidence) == "CHAIN"
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/brain.py](/home/huan/claude-bug-bounty/brain.py#L2372)
+
+FUNCTION:
+`exploit_finding()`
+
+CHANGE:
+No direct change in this subsystem pass, except update callers so triage no longer invokes it automatically.
+
+REASON:
+You asked for a triage upgrade only. Keeping `exploit_finding()` unchanged avoids spilling into the exploit subsystem.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+# no internal changes here
+# only remove/avoid automatic call from auto_triage_and_exploit()
+```
+
+If you want, I can do the next pass on this same subsystem and make the scoring consume normalized finding fields instead of raw finding strings.
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L4151)
+
+FUNCTION:
+`LoopDetector`
+
+CHANGE:
+Replace the current repetition counter with a small explicit state machine that tracks:
+- `ACTIVE`
+- `WARNING`
+- `BLOCKED`
+- `RECOVERING`
+- `STABLE`
+
+Each tracked tool attempt should emit a structured status instead of just `(warn, must_break)`, for example:
+- `state`
+- `reason`
+- `repeat_count`
+- `session_count`
+- `recommended_action`
+
+Keep the existing sliding-window signature idea, but make it only one input into state transitions rather than the whole policy.
+
+REASON:
+The current class is still a heuristic threshold checker. It knows a tool is repeating, but it does not know whether the agent is merely noisy, genuinely blocked, or already in recovery. A tiny state machine is the minimal step that makes recovery explicit without rewriting orchestration.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+from dataclasses import dataclass
+from enum import Enum
+
+class LoopState(str, Enum):
+    ACTIVE = "active"
+    WARNING = "warning"
+    BLOCKED = "blocked"
+    RECOVERING = "recovering"
+    STABLE = "stable"
+
+@dataclass(slots=True)
+class LoopStatus:
+    state: LoopState
+    repeat_count: int
+    session_count: int
+    reason: str
+    should_warn: bool = False
+    should_recover: bool = False
+
+class LoopDetector:
+    WINDOW = 12
+    WARN_AT = 3
+    BLOCK_AT = 5
+    HARD_CAP = 2
+
+    def __init__(self):
+        self._history = []
+        self._counts = {}
+        self._session_counts = {}
+        self._state = LoopState.ACTIVE
+        self._last_tool = ""
+        self._recovery_attempts = 0
+
+    def observe_attempt(self, tool: str, args: dict) -> LoopStatus:
+        sig = tool + ":" + json.dumps(args, sort_keys=True)[:300]
+        self._record_signature(sig, tool)
+
+        repeat_n = self._counts[sig]
+        session_n = self._session_counts[tool]
+
+        if session_n > self.HARD_CAP and tool not in self.EXEMPT_SESSION_CAP:
+            self._state = LoopState.BLOCKED
+            return LoopStatus(self._state, repeat_n, session_n, "session hard cap reached", should_recover=True)
+
+        if repeat_n >= self.BLOCK_AT:
+            self._state = LoopState.BLOCKED
+            return LoopStatus(self._state, repeat_n, session_n, "same tool+args repeated too often", should_recover=True)
+
+        if repeat_n >= self.WARN_AT:
+            self._state = LoopState.WARNING
+            return LoopStatus(self._state, repeat_n, session_n, "same tool+args is repeating", should_warn=True)
+
+        self._state = LoopState.ACTIVE
+        return LoopStatus(self._state, repeat_n, session_n, "healthy")
+
+    def observe_result(self, tool: str, observation: str) -> LoopStatus:
+        text = (observation or "").lower()
+
+        if any(token in text for token in ("scope violation", "tool_unavailable", "stub_not_implemented")):
+            self._state = LoopState.BLOCKED
+            return LoopStatus(self._state, 0, self._session_counts.get(tool, 0), "hard blocked by environment", should_recover=True)
+
+        if any(token in text for token in ("no recon data found", "no parameterized urls", "no live hosts", "blocked", "access denied")):
+            self._state = LoopState.WARNING
+            return LoopStatus(self._state, 0, self._session_counts.get(tool, 0), "tool produced no-progress signal", should_warn=True)
+
+        self._state = LoopState.STABLE
+        self._recovery_attempts = 0
+        return LoopStatus(self._state, 0, self._session_counts.get(tool, 0), "forward progress observed")
+
+    def begin_recovery(self) -> None:
+        self._state = LoopState.RECOVERING
+        self._recovery_attempts += 1
+
+    def reset_after_recovery(self) -> None:
+        self._history.clear()
+        self._counts.clear()
+        self._state = LoopState.ACTIVE
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L4884)
+
+FUNCTION:
+`ReActAgent.step()`
+
+CHANGE:
+Update the loop-control call sites to use two phases:
+1. `observe_attempt()` before dispatch
+2. `observe_result()` after dispatch
+
+Use the returned `LoopStatus` to decide whether to:
+- log a warning
+- trigger `RecoveryController`
+- reset loop history after successful recovery
+- keep going if the tool made progress
+
+REASON:
+Right now `step()` treats loop detection as a pre-dispatch boolean gate. That misses an important distinction: some repeated tools are fine if they produce new signal, while some first-time tools are blocked immediately. The state machine only becomes useful if `step()` feeds it both the attempted action and the resulting observation.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+status = self.loop_detector.observe_attempt(name, args)
+if status.should_recover:
+    self.loop_detector.begin_recovery()
+    fallback = self.recovery.fallback_action(name, args)
+    ...
+    fb_obs = self.dispatcher.dispatch(fb_name, fb_args)
+    fb_status = self.loop_detector.observe_result(fb_name, fb_obs)
+    if fb_status.state in {LoopState.STABLE, LoopState.ACTIVE}:
+        self.loop_detector.reset_after_recovery()
+    results.append(...)
+    continue
+
+if status.should_warn:
+    results.append(f"[SYSTEM] Loop warning on '{name}': {status.reason}")
+
+obs = self.dispatcher.dispatch(name, args)
+result_status = self.loop_detector.observe_result(name, obs)
+
+if result_status.state == LoopState.BLOCKED:
+    self.loop_detector.begin_recovery()
+    results.append(f"[SYSTEM] '{name}' is blocked: {result_status.reason}")
+elif result_status.state == LoopState.WARNING:
+    obs += f"\n\n[SYSTEM WARNING] {result_status.reason}"
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L4204)
+
+FUNCTION:
+`RecoveryController.fallback_action()`
+
+CHANGE:
+Keep the existing fallback choices, but make them accept the loop state reason so recovery is selected by block type rather than only by repeated tool name.
+Examples of reasons:
+- `same tool+args repeated too often`
+- `session hard cap reached`
+- `tool produced no-progress signal`
+- `hard blocked by environment`
+
+REASON:
+The current recovery selector already has good incremental behavior, but it is keyed mostly off repeated tool names and recent observations. Passing the loop-state reason lets it make cleaner pivots without changing other subsystems.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def fallback_action(self, tool: str, args: dict | None = None, reason: str = "") -> tuple[str, dict] | None:
+    reason = reason.lower()
+
+    if "no-progress signal" in reason and tool in {"run_recon", "run_vuln_scan"}:
+        return ("run_curl_test", {"url": f"https://{self.domain}", "note": "Recovery after blocked scan path"})
+
+    if "hard blocked by environment" in reason and tool in {"search_hackerone_reports", "learn_from_h1"}:
+        return ("read_recon_summary", {})
+
+    if "session hard cap" in reason and tool == "read_recon_summary":
+        return ("run_js_analysis", {})
+
+    # fall back to current logic
+    ...
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L4365)
+
+FUNCTION:
+`AgentTracer.loop_warn()`, plus new `loop_state()`
+
+CHANGE:
+Add one tracer event for state transitions:
+- previous state
+- new state
+- tool
+- reason
+
+Keep the existing warn/break events for compatibility.
+
+REASON:
+Without state-transition traces, the new state machine will be harder to debug than the old counters. This is still within the loop-detection subsystem because it only improves observability of loop decisions.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def loop_state(self, tool: str, previous: str, current: str, reason: str, step: int) -> None:
+    self._write({
+        "event": "loop_state",
+        "step": step,
+        "tool": tool,
+        "previous": previous,
+        "current": current,
+        "reason": reason,
+    })
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L5313)
+
+FUNCTION:
+`ReActAgent.run()`
+
+CHANGE:
+No behavior redesign. Only ensure that when operator bump guidance is consumed or a recovery action succeeds, the loop detector resets to `ACTIVE` cleanly.
+
+REASON:
+`run()` should remain the outer driver. The only loop-detection responsibility here is clearing stale blocked/warning state after an explicit human or recovery intervention.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+if bump_msg:
+    self.loop_detector.reset_after_recovery()
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tests/test_loop_detector.py](/home/huan/claude-bug-bounty/tests/test_loop_detector.py)
+
+FUNCTION:
+new tests:
+- `test_repeated_same_tool_enters_warning_then_blocked()`
+- `test_successful_result_returns_to_stable()`
+- `test_environment_block_triggers_blocked_even_without_repetition()`
+- `test_recovery_reset_returns_to_active()`
+
+CHANGE:
+Add deterministic tests around the state transitions only.
+
+REASON:
+This subsystem change is mostly control logic. Small state-transition tests give much better protection than broad integration tests here.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def test_repeated_same_tool_enters_warning_then_blocked():
+    ld = LoopDetector()
+    for _ in range(2):
+        status = ld.observe_attempt("read_recon_summary", {})
+    assert status.state in {LoopState.ACTIVE, LoopState.WARNING}
+    status = ld.observe_attempt("read_recon_summary", {})
+    assert status.state == LoopState.WARNING
+    for _ in range(3):
+        status = ld.observe_attempt("read_recon_summary", {})
+    assert status.state == LoopState.BLOCKED
+
+def test_successful_result_returns_to_stable():
+    ld = LoopDetector()
+    ld.observe_attempt("run_curl_test", {"url": "https://x"})
+    status = ld.observe_result("run_curl_test", "HTTP/1.1 200 OK\ninteresting endpoint")
+    assert status.state == LoopState.STABLE
+
+def test_environment_block_triggers_blocked_even_without_repetition():
+    ld = LoopDetector()
+    ld.observe_attempt("run_sqlmap_targeted", {})
+    status = ld.observe_result("run_sqlmap_targeted", "SCOPE VIOLATION: blocked")
+    assert status.state == LoopState.BLOCKED
+
+def test_recovery_reset_returns_to_active():
+    ld = LoopDetector()
+    ld.begin_recovery()
+    ld.reset_after_recovery()
+    assert ld._state == LoopState.ACTIVE
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L4151)
+
+FUNCTION:
+`LoopDetector.record()`
+
+CHANGE:
+Remove or deprecate `record()` after migrating `ReActAgent.step()` to `observe_attempt()` and `observe_result()`.
+
+REASON:
+Keeping both APIs would create two loop policies in one file. The incremental upgrade is cleaner if the old boolean API becomes a thin compatibility wrapper or is retired immediately.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def record(self, tool: str, args: dict) -> tuple[bool, bool]:
+    status = self.observe_attempt(tool, args)
+    return status.should_warn, status.should_recover
+```
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+FILE:
+[/home/huan/claude-bug-bounty/tools/process_session.py](/home/huan/claude-bug-bounty/tools/process_session.py)
+
+FUNCTION:
+New module:
+- `SessionConfig`
+- `SessionResult`
+- `PromptMatch`
+- `BaseSession`
+- `TmuxSession`
+- `LocalPtySession`
+- `SessionFactory`
+
+CHANGE:
+Add a generic reusable session API for long-running interactive CLIs.
+
+Support:
+- prompt detection using generic regex patterns only
+- incremental output polling
+- input injection with `send()`
+- hard timeout and stall timeout
+- clean teardown
+- one-shot compatibility via `run_to_completion()`
+
+Prefer `tmux` when available; fall back to a local PTY-backed session if `tmux` is missing.
+
+REASON:
+Right now the execution layer is mostly `subprocess.run()` or `Popen(...).wait()`, which works for fire-and-forget commands but not for interactive or long-running CLIs. A dedicated session module is the smallest generic fix and keeps tool logic out of the process layer.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+from __future__ import annotations
+from dataclasses import dataclass, field
+from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+import time
+import uuid
+
+GENERIC_PROMPT_PATTERNS = (
+    re.compile(r"(?m)^[^\n]{0,80}[>#\$] ?$"),
+    re.compile(r"(?i)(continue|confirm|password|passphrase|input|choice|selection)\s*[:?]\s*$"),
+    re.compile(r"(?i)\b(yes/no|y/n)\b.*[:?]?\s*$"),
+    re.compile(r"(?i)press\s+enter\s+to\s+continue"),
+)
+
+@dataclass(slots=True)
+class SessionConfig:
+    command: list[str] | str
+    cwd: str | None = None
+    env: dict[str, str] | None = None
+    hard_timeout: float = 600.0
+    stall_timeout: float = 30.0
+    poll_interval: float = 0.25
+    prompt_patterns: tuple[re.Pattern[str], ...] = GENERIC_PROMPT_PATTERNS
+    use_tmux: bool = True
+    session_name: str = field(default_factory=lambda: f"oxh-{uuid.uuid4().hex[:8]}")
+
+@dataclass(slots=True)
+class PromptMatch:
+    matched: bool
+    pattern: str = ""
+    line: str = ""
+
+@dataclass(slots=True)
+class SessionResult:
+    ok: bool
+    returncode: int | None
+    output: str
+    prompt: PromptMatch
+    stalled: bool = False
+    timed_out: bool = False
+
+class BaseSession:
+    def start(self) -> None: ...
+    def read_incremental(self) -> str: ...
+    def send(self, text: str, newline: bool = True) -> None: ...
+    def wait_for_activity(self) -> SessionResult: ...
+    def terminate(self) -> None: ...
+    def run_to_completion(self) -> SessionResult: ...
+
+class TmuxSession(BaseSession):
+    def __init__(self, cfg: SessionConfig):
+        self.cfg = cfg
+        self._buffer = ""
+        self._last_activity = time.monotonic()
+        self._last_capture = ""
+
+    def start(self) -> None:
+        cmd = self.cfg.command if isinstance(self.cfg.command, str) else subprocess.list2cmdline(self.cfg.command)
+        subprocess.run(
+            ["tmux", "new-session", "-d", "-s", self.cfg.session_name, cmd],
+            cwd=self.cfg.cwd,
+            env=self.cfg.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def read_incremental(self) -> str:
+        snap = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", self.cfg.session_name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        if snap.startswith(self._last_capture):
+            delta = snap[len(self._last_capture):]
+        else:
+            delta = snap
+        if delta:
+            self._last_activity = time.monotonic()
+            self._buffer += delta
+        self._last_capture = snap
+        return delta
+
+    def send(self, text: str, newline: bool = True) -> None:
+        payload = text + ("\n" if newline else "")
+        subprocess.run(
+            ["tmux", "send-keys", "-t", self.cfg.session_name, payload, "Enter" if newline else ""],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def wait_for_activity(self) -> SessionResult:
+        started = time.monotonic()
+        while True:
+            delta = self.read_incremental()
+            prompt = detect_prompt(self._buffer, self.cfg.prompt_patterns)
+            if prompt.matched:
+                return SessionResult(True, None, self._buffer, prompt)
+
+            if time.monotonic() - started > self.cfg.hard_timeout:
+                return SessionResult(False, None, self._buffer, prompt, timed_out=True)
+
+            if time.monotonic() - self._last_activity > self.cfg.stall_timeout:
+                return SessionResult(False, None, self._buffer, prompt, stalled=True)
+
+            pane_dead = subprocess.run(
+                ["tmux", "has-session", "-t", self.cfg.session_name],
+                capture_output=True,
+                text=True,
+            ).returncode != 0
+            if pane_dead:
+                return SessionResult(True, 0, self._buffer, prompt)
+
+            time.sleep(self.cfg.poll_interval)
+
+    def terminate(self) -> None:
+        subprocess.run(["tmux", "kill-session", "-t", self.cfg.session_name], capture_output=True, text=True)
+
+class LocalPtySession(BaseSession):
+    # Same public API, but backed by subprocess.Popen + PTY
+    ...
+
+def detect_prompt(output: str, patterns: tuple[re.Pattern[str], ...]) -> PromptMatch:
+    tail = "\n".join(output.splitlines()[-5:])
+    for pattern in patterns:
+        m = pattern.search(tail)
+        if m:
+            return PromptMatch(True, pattern.pattern, m.group(0))
+    return PromptMatch(False)
+
+class SessionFactory:
+    @staticmethod
+    def create(cfg: SessionConfig) -> BaseSession:
+        if cfg.use_tmux and shutil.which("tmux"):
+            return TmuxSession(cfg)
+        return LocalPtySession(cfg)
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L199)
+
+FUNCTION:
+`run_cmd()`
+
+CHANGE:
+Turn `run_cmd()` into a thin compatibility wrapper over the new session API.
+Keep the current signature, but add optional parameters for:
+- `stream`
+- `stall_timeout`
+- `allow_prompt`
+
+Return the same `(success, output)` shape so existing callers do not break.
+
+REASON:
+`run_cmd()` is the narrowest seam already used across the tool layer. Upgrading this one function lets the rest of the file adopt the session API incrementally.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+from tools.process_session import SessionConfig, SessionFactory
+
+def run_cmd(cmd, cwd=None, timeout=600, stream=False, stall_timeout=30, allow_prompt=False):
+    cfg = SessionConfig(
+        command=cmd,
+        cwd=cwd,
+        hard_timeout=timeout,
+        stall_timeout=stall_timeout,
+    )
+    session = SessionFactory.create(cfg)
+    try:
+        session.start()
+        result = session.run_to_completion()
+        if stream and result.output:
+            print(result.output, end="", flush=True)
+
+        if result.timed_out:
+            return False, result.output + "\n[TIMEOUT] hard timeout reached"
+        if result.stalled and not allow_prompt:
+            return False, result.output + "\n[STALL] no new output before stall timeout"
+        return result.ok, result.output
+    finally:
+        session.terminate()
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L281)
+
+FUNCTION:
+`run_recon()`, `run_vuln_scan()`, `generate_reports()`
+
+CHANGE:
+Replace direct `subprocess.Popen(...).wait()` and shell execution with the session wrapper, but keep the existing business logic and return shapes unchanged.
+
+For long-running pipeline phases:
+- use `stream=True`
+- use a larger `hard_timeout`
+- use a moderate `stall_timeout`
+- treat `stalled` as partial/error rather than hanging forever
+
+REASON:
+These functions are exactly where long-running command execution already happens. Swapping the execution primitive here upgrades the process layer without changing memory, reporting, or orchestration.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def run_recon(domain, quick=False):
+    script = os.path.join(TOOLS_DIR, "recon_engine.sh")
+    cmd = ["bash", script, domain]
+    if quick:
+        cmd.append("--quick")
+
+    ok, output = run_cmd(cmd, cwd=BASE_DIR, timeout=1800, stream=True, stall_timeout=90)
+    snapshot = _recon_snapshot(_resolve_recon_dir(domain))
+
+    if ok:
+        return _hunt_result("success", f"Recon completed for {domain}", artifacts=snapshot)
+
+    state = "partial" if any(snapshot.values()) else "error"
+    return _hunt_result(state, f"Recon did not complete cleanly for {domain}", artifacts=snapshot)
+
+def generate_reports(domain):
+    script = os.path.join(TOOLS_DIR, "report_generator.py")
+    success, output = run_cmd(["python3", script, findings_dir], cwd=BASE_DIR, timeout=300, stream=True, stall_timeout=45)
+    print(output)
+    ...
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py)
+
+FUNCTION:
+New generic helpers:
+- `open_session()`
+- `send_session_input()`
+- `read_session_output()`
+- `close_session()`
+
+CHANGE:
+Expose a small reusable API from `tools/hunt.py` for future callers that need interactive sessions, while keeping all prompt handling generic and delegated to `tools/process_session.py`.
+
+REASON:
+This gives the rest of 0xHunter one stable process-execution interface instead of encouraging more direct `subprocess.run()` calls.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+_ACTIVE_SESSIONS: dict[str, BaseSession] = {}
+
+def open_session(command, cwd=None, timeout=600, stall_timeout=30) -> str:
+    cfg = SessionConfig(command=command, cwd=cwd, hard_timeout=timeout, stall_timeout=stall_timeout)
+    session = SessionFactory.create(cfg)
+    session.start()
+    _ACTIVE_SESSIONS[cfg.session_name] = session
+    return cfg.session_name
+
+def send_session_input(session_id: str, text: str, newline: bool = True) -> str:
+    session = _ACTIVE_SESSIONS[session_id]
+    session.send(text, newline=newline)
+    result = session.wait_for_activity()
+    return result.output
+
+def read_session_output(session_id: str) -> str:
+    return _ACTIVE_SESSIONS[session_id].read_incremental()
+
+def close_session(session_id: str) -> None:
+    session = _ACTIVE_SESSIONS.pop(session_id, None)
+    if session:
+        session.terminate()
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/process_session.py](/home/huan/claude-bug-bounty/tools/process_session.py)
+
+FUNCTION:
+`detect_prompt()`, `run_to_completion()`
+
+CHANGE:
+Use only generic prompt handling rules:
+- detect common shell-style line endings
+- detect generic confirmation/input prompts
+- detect stalls separately from prompts
+- do not encode any tool names, banners, or prompt strings
+
+REASON:
+The fix needs to remain tool-agnostic and safe. Prompt detection should recognize interaction needs without learning any tool-specific behavior.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def run_to_completion(self) -> SessionResult:
+    started = time.monotonic()
+    while True:
+        self.read_incremental()
+        prompt = detect_prompt(self._buffer, self.cfg.prompt_patterns)
+
+        if prompt.matched:
+            return SessionResult(ok=True, returncode=None, output=self._buffer, prompt=prompt)
+
+        if self.process_has_exited():
+            return SessionResult(ok=self.exit_code() == 0, returncode=self.exit_code(), output=self._buffer, prompt=prompt)
+
+        if time.monotonic() - self._last_activity > self.cfg.stall_timeout:
+            return SessionResult(ok=False, returncode=None, output=self._buffer, prompt=prompt, stalled=True)
+
+        if time.monotonic() - started > self.cfg.hard_timeout:
+            return SessionResult(ok=False, returncode=None, output=self._buffer, prompt=prompt, timed_out=True)
+
+        time.sleep(self.cfg.poll_interval)
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tests/test_process_session.py](/home/huan/claude-bug-bounty/tests/test_process_session.py)
+
+FUNCTION:
+New tests:
+- `test_detects_generic_prompt()`
+- `test_marks_stall_without_prompt()`
+- `test_can_send_input_and_read_incremental_output()`
+- `test_run_cmd_compat_wrapper_preserves_tuple_shape()`
+
+CHANGE:
+Add focused tests against a tiny local interactive script used only for session behavior.
+
+REASON:
+The risky part of this subsystem is control flow, not business logic. Small tests will catch regressions in prompt detection, stall handling, and compatibility.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def test_detects_generic_prompt():
+    match = detect_prompt("Name: ", GENERIC_PROMPT_PATTERNS)
+    assert match.matched is True
+
+def test_marks_stall_without_prompt():
+    session = SessionFactory.create(SessionConfig(command=["python3", "-c", "import time; time.sleep(5)"], stall_timeout=0.5, use_tmux=False))
+    session.start()
+    result = session.run_to_completion()
+    assert result.stalled is True
+
+def test_can_send_input_and_read_incremental_output(tmp_path):
+    script = tmp_path / "mini_repl.py"
+    script.write_text("print('Ready:'); v=input(); print('Echo='+v)")
+    session = SessionFactory.create(SessionConfig(command=["python3", str(script)], use_tmux=False))
+    session.start()
+    first = session.wait_for_activity()
+    assert "Ready:" in first.output
+    session.send("hello")
+    second = session.wait_for_activity()
+    assert "Echo=hello" in second.output
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L199)
+
+FUNCTION:
+All remaining direct `subprocess.run()` call sites inside generic command helpers
+
+CHANGE:
+Do not remove every subprocess use in one pass. For this incremental step:
+- replace shared helper paths first
+- leave isolated special cases alone unless they already route through `run_cmd()`
+
+REASON:
+That keeps the subsystem change small and reduces regression risk. The new session API becomes the standard path without forcing a whole-file rewrite.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+# Phase 1:
+# - run_cmd() -> session-backed
+# - run_recon()/run_vuln_scan()/generate_reports() -> session-backed
+# Phase 2 later:
+# - migrate isolated direct subprocess calls one by one onto the same API
+```
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py)
+
+FUNCTION:
+New `PhaseOrchestrator`, `SubtaskEnvelope`, `spawn_fresh_context()`
+
+CHANGE:
+Add a small generic multi-agent orchestration layer for benign automation with four roles:
+- `planner`
+- `executor`
+- `reviewer`
+- `reporter`
+
+Each role gets a fresh context built from:
+- current objective
+- minimal shared state snapshot
+- latest artifact references
+- explicit role instructions
+
+Keep the existing single-agent path intact. Add this as an optional orchestration mode only.
+
+REASON:
+The current agent keeps one growing context across the whole run. A generic phase-based orchestrator gives you clean context boundaries without rewriting the rest of the runtime.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+from dataclasses import dataclass, field
+
+@dataclass(slots=True)
+class SubtaskEnvelope:
+    role: str
+    objective_id: str
+    title: str
+    input_summary: str
+    artifact_paths: list[str] = field(default_factory=list)
+    constraints: list[str] = field(default_factory=list)
+
+class PhaseOrchestrator:
+    ROLES = ("planner", "executor", "reviewer", "reporter")
+
+    def __init__(self, llm_client, memory, tracer=None):
+        self.llm_client = llm_client
+        self.memory = memory
+        self.tracer = tracer
+
+    def spawn_fresh_context(self, env: SubtaskEnvelope) -> str:
+        return f"""
+Role: {env.role}
+Objective: {env.title}
+Objective ID: {env.objective_id}
+
+Input:
+{env.input_summary}
+
+Artifacts:
+{chr(10).join(env.artifact_paths) or "(none)"}
+
+Constraints:
+{chr(10).join(env.constraints) or "(none)"}
+
+Rules:
+- Operate only on this objective
+- Do not assume hidden history
+- Return structured output only
+"""
+
+    def run_objective(self, env: SubtaskEnvelope) -> dict:
+        prompt = self.spawn_fresh_context(env)
+        text = self.llm_client.chat(None, "You are a generic workflow sub-agent.", prompt)
+        return {"role": env.role, "objective_id": env.objective_id, "output": text}
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L5313)
+
+FUNCTION:
+`run()`
+
+CHANGE:
+Wrap the current outer loop with a simple objective lifecycle:
+- `PENDING`
+- `IN_PROGRESS`
+- `REVIEW`
+- `DONE`
+- `BLOCKED`
+
+The planner creates the next benign subtask, the executor handles it, the reviewer checks it, and the reporter writes the final summary.
+
+REASON:
+This gives you multi-agent structure without changing tool execution, loop logic, or memory internals all at once.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def run(self) -> dict:
+    while not all_done(self.memory.objectives):
+        obj = next_pending_objective(self.memory.objectives)
+        mark_in_progress(obj)
+
+        plan_env = SubtaskEnvelope(
+            role="planner",
+            objective_id=obj["id"],
+            title=obj["title"],
+            input_summary=obj["summary"],
+        )
+        plan_result = self.orchestrator.run_objective(plan_env)
+
+        exec_env = SubtaskEnvelope(
+            role="executor",
+            objective_id=obj["id"],
+            title=obj["title"],
+            input_summary=plan_result["output"],
+        )
+        exec_result = self.orchestrator.run_objective(exec_env)
+
+        review_env = SubtaskEnvelope(
+            role="reviewer",
+            objective_id=obj["id"],
+            title=obj["title"],
+            input_summary=exec_result["output"],
+        )
+        review_result = self.orchestrator.run_objective(review_env)
+
+        if review_passed(review_result):
+            mark_done(obj, exec_result, review_result)
+        else:
+            mark_blocked(obj, review_result)
+
+    return build_final_summary(self.memory.objectives)
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/memory/schemas.py](/home/huan/claude-bug-bounty/memory/schemas.py)
+
+FUNCTION:
+New `validate_objective_entry()`, `make_objective_entry()`
+
+CHANGE:
+Add a tiny schema for orchestration state:
+- `id`
+- `title`
+- `status`
+- `owner_role`
+- `input_summary`
+- `result_summary`
+- `artifacts`
+- `attempts`
+- `updated_at`
+
+REASON:
+Fresh-context sub-agents only work if the shared state between them is small and explicit.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+OBJECTIVE_REQUIRED = {"id", "title", "status", "updated_at", "schema_version"}
+OBJECTIVE_OPTIONAL = {"owner_role", "input_summary", "result_summary", "artifacts", "attempts"}
+
+VALID_OBJECTIVE_STATUS = {"pending", "in_progress", "review", "done", "blocked"}
+
+def validate_objective_entry(entry: dict) -> dict:
+    ...
+    if entry["status"] not in VALID_OBJECTIVE_STATUS:
+        raise SchemaError(...)
+    return entry
+
+def make_objective_entry(title: str, input_summary: str = "") -> dict:
+    return validate_objective_entry({
+        "id": new_id(),
+        "title": title,
+        "status": "pending",
+        "input_summary": input_summary,
+        "attempts": 0,
+        "updated_at": now_iso(),
+        "schema_version": CURRENT_SCHEMA_VERSION,
+    })
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/memory/hunt_journal.py](/home/huan/claude-bug-bounty/memory/hunt_journal.py)
+
+FUNCTION:
+New `append_objective_transition()`
+
+CHANGE:
+Log objective state changes separately from normal observations:
+- planner created objective
+- executor completed objective
+- reviewer accepted/rejected
+- reporter summarized
+
+REASON:
+This makes the orchestration auditable without changing the rest of the journal format.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def append_objective_transition(self, objective_id: str, from_status: str, to_status: str, role: str, note: str = ""):
+    self.append({
+        "ts": now_iso(),
+        "target": "generic-workflow",
+        "action": "orchestrate",
+        "vuln_class": "none",
+        "endpoint": objective_id,
+        "result": "partial" if to_status == "blocked" else "confirmed",
+        "severity": "none",
+        "notes": f"{role}: {from_status} -> {to_status}. {note}",
+        "schema_version": 1,
+    })
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L4884)
+
+FUNCTION:
+`step()`
+
+CHANGE:
+Do not let `step()` talk to every role. Keep `step()` as the executor path only when orchestration mode is on. Planner/reviewer/reporter calls should happen through `PhaseOrchestrator`, not through the main ReAct loop.
+
+REASON:
+This keeps responsibilities separate and avoids turning one giant loop into a fake multi-agent system.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def step(self) -> str | None:
+    if self.orchestration_mode and self.current_role != "executor":
+        return "[SYSTEM] step() is executor-only in orchestration mode."
+    ...
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py)
+
+FUNCTION:
+New `build_shared_state_snapshot()`
+
+CHANGE:
+Create one compact shared-state serializer used between sub-agents.
+Include only:
+- active objectives
+- last successful outputs
+- artifact paths
+- operator guidance
+- high-level run status
+
+Do not include full raw observation history.
+
+REASON:
+The point of multi-agent orchestration is fresh context. Passing the whole transcript would defeat that.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def build_shared_state_snapshot(memory) -> dict:
+    return {
+        "objectives": memory.objectives[-20:],
+        "recent_successes": memory.findings_log[-10:],
+        "artifacts": memory.session_artifacts[-20:],
+        "operator_guidance": memory.working_memory[:1000],
+    }
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tests/test_orchestration.py](/home/huan/claude-bug-bounty/tests/test_orchestration.py)
+
+FUNCTION:
+New tests:
+- `test_objective_lifecycle_transitions()`
+- `test_fresh_context_does_not_include_full_history()`
+- `test_blocked_objective_stays_blocked_until_replanned()`
+
+CHANGE:
+Add narrow tests for orchestration state only.
+
+REASON:
+This subsystem is mostly coordination logic, so tight state-transition tests are the safest way to add it incrementally.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def test_objective_lifecycle_transitions():
+    obj = make_objective_entry("Summarize inbox")
+    assert obj["status"] == "pending"
+    obj["status"] = "in_progress"
+    obj["status"] = "review"
+    obj["status"] = "done"
+    assert obj["status"] == "done"
+
+def test_fresh_context_does_not_include_full_history():
+    env = SubtaskEnvelope(role="planner", objective_id="1", title="Draft summary", input_summary="Use latest note")
+    text = orchestrator.spawn_fresh_context(env)
+    assert "Full raw observation history" not in text
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py)
+
+FUNCTION:
+`run_agent_hunt()`
+
+CHANGE:
+Add one optional flag or internal switch to enable orchestration mode, but keep the default path unchanged.
+
+REASON:
+This keeps the change incremental and reversible.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def run_agent_hunt(..., orchestration_mode: bool = False):
+    agent = ReActAgent(...)
+    agent.orchestration_mode = orchestration_mode
+    if orchestration_mode:
+        agent.orchestrator = PhaseOrchestrator(agent._llm_client, memory, tracer)
+    return agent.run()
+```
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+**Memory**
+
+FILE:
+[/home/huan/claude-bug-bounty/memory/pattern_db.py](/home/huan/claude-bug-bounty/memory/pattern_db.py)
+
+FUNCTION:
+`PatternDB.__init__()`, `save()`, `match()`, plus new:
+`save_graph_node()`, `save_graph_edge()`, `query_graph()`
+
+CHANGE:
+Keep the existing JSONL pattern store for backward compatibility, but add a small SQLite-backed graph store inside the same module for relationship-aware memory.
+
+Use it only for benign hunt metadata:
+- `asset`
+- `host`
+- `service`
+- `technology`
+- `finding`
+
+And edges like:
+- `hosts`
+- `exposes`
+- `runs`
+- `has_finding`
+
+REASON:
+Right now `PatternDB` can only answer overlap-style pattern matches. It cannot answer relationship questions across discovered assets and findings. Adding a lightweight graph here is the smallest memory-only upgrade and avoids touching orchestration or execution.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+class PatternDB:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.sqlite_path = self.path.with_suffix(".db")
+        self._init_graph_db()
+
+    def _init_graph_db(self):
+        # tables: graph_nodes(id, kind, key, label, props_json, created_at)
+        #         graph_edges(id, src_key, dst_key, rel, props_json, created_at)
+        pass
+
+    def save_graph_node(self, kind: str, key: str, label: str, props: dict | None = None) -> None:
+        # upsert by unique key
+        pass
+
+    def save_graph_edge(self, src_key: str, dst_key: str, rel: str, props: dict | None = None) -> None:
+        # dedupe by (src_key, dst_key, rel)
+        pass
+
+    def query_graph(self, sql: str, params: tuple = ()) -> list[dict]:
+        # readonly helper for graph-style queries
+        pass
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/memory/schemas.py](/home/huan/claude-bug-bounty/memory/schemas.py)
+
+FUNCTION:
+New schema helpers:
+`validate_graph_node()`, `validate_graph_edge()`
+
+CHANGE:
+Add strict schema validation for graph nodes and edges.
+Suggested required fields:
+- Node: `kind`, `key`, `label`
+- Edge: `src_key`, `dst_key`, `rel`
+
+REASON:
+The current memory schemas are strict and that is a good pattern. The graph layer should follow the same discipline so memory stays queryable and predictable.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+GRAPH_NODE_REQUIRED = {"kind", "key", "label"}
+GRAPH_EDGE_REQUIRED = {"src_key", "dst_key", "rel"}
+
+def validate_graph_node(node: dict) -> dict:
+    # enforce allowed kinds and string keys
+    return node
+
+def validate_graph_edge(edge: dict) -> dict:
+    # enforce relation vocabulary
+    return edge
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/memory/hunt_journal.py](/home/huan/claude-bug-bounty/memory/hunt_journal.py)
+
+FUNCTION:
+New `append_memory_event()`
+
+CHANGE:
+Add a narrow journal helper for memory mutations:
+- pattern saved
+- graph node added
+- graph edge added
+- graph query executed
+
+REASON:
+Memory becomes much easier to audit if graph writes are visible in the journal instead of being silent background state changes.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def append_memory_event(self, target: str, note: str, result: str = "informational"):
+    self.append({
+        "ts": now_iso(),
+        "target": target,
+        "action": "remember",
+        "vuln_class": "none",
+        "endpoint": "memory",
+        "result": result,
+        "notes": note,
+        "schema_version": 1,
+    })
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L1540)
+
+FUNCTION:
+`ToolDispatcher.__init__()`
+
+CHANGE:
+No orchestration changes. Only initialize the enhanced `PatternDB` as before, so existing memory wiring stays intact.
+
+REASON:
+This keeps the memory upgrade isolated. The dispatcher already owns memory wiring, so no new subsystem needs to know about database setup.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+self.pattern_db = PatternDB(mem_dir / "patterns.jsonl")
+# PatternDB now internally also manages patterns.db for graph data
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/agent.py](/home/huan/claude-bug-bounty/agent.py#L1816)
+
+FUNCTION:
+The local finding capture helpers that already create normalized enum/source findings
+
+CHANGE:
+When a benign finding is added, also write graph entities incrementally:
+- host node
+- finding node
+- `has_finding` edge
+
+If a technology/framework signal is known, add a `technology` node and `runs` edge.
+
+REASON:
+This is the lowest-friction place to populate the graph, because the agent already has a structured mini-finding object there.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+self.pattern_db.save_graph_node("host", host_key, host_label)
+self.pattern_db.save_graph_node("finding", finding_key, finding_title, {"severity": severity})
+self.pattern_db.save_graph_edge(host_key, finding_key, "has_finding")
+
+if framework:
+    self.pattern_db.save_graph_node("technology", tech_key, framework)
+    self.pattern_db.save_graph_edge(host_key, tech_key, "runs")
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tests/test_pattern_graph.py](/home/huan/claude-bug-bounty/tests/test_pattern_graph.py)
+
+FUNCTION:
+New tests:
+`test_graph_node_upsert()`, `test_graph_edge_dedup()`, `test_pattern_jsonl_still_works()`
+
+CHANGE:
+Add focused tests for:
+- graph insert/upsert
+- edge dedup
+- no regression to current JSONL pattern matching
+
+REASON:
+The memory subsystem is expanding shape, not changing purpose. Regression tests should prove both stores can coexist.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def test_graph_node_upsert(tmp_path):
+    db = PatternDB(tmp_path / "patterns.jsonl")
+    db.save_graph_node("host", "host:app.example.com", "app.example.com")
+    db.save_graph_node("host", "host:app.example.com", "app.example.com")
+    rows = db.query_graph("select count(*) as n from graph_nodes where key = ?", ("host:app.example.com",))
+    assert rows[0]["n"] == 1
+```
+
+**Reporting**
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/report_generator.py](/home/huan/claude-bug-bounty/tools/report_generator.py)
+
+FUNCTION:
+New:
+`collect_report_data()`, `group_findings_by_target()`, `render_summary()`
+
+CHANGE:
+Split reporting into two stages:
+1. collect a structured report data object from findings and memory
+2. render markdown from that object
+
+Keep the current template text, but stop assembling reports directly from scattered parsing branches.
+
+REASON:
+The current file mixes parsing, severity mapping, templating, and output writing together. A structured report object is the smallest reporting-only improvement and makes future formats much easier.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def collect_report_data(findings_dir: str, target_name: str) -> dict:
+    return {
+        "target": target_name,
+        "generated_at": now_iso(),
+        "findings": load_findings(findings_dir),
+        "by_severity": summarize_severity(...),
+        "by_target": group_findings_by_target(...),
+        "top_technologies": [],
+        "graph_summary": None,
+    }
+
+def group_findings_by_target(findings: list[dict]) -> dict[str, list[dict]]:
+    grouped = {}
+    for finding in findings:
+        grouped.setdefault(finding["url"], []).append(finding)
+    return grouped
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/report_generator.py](/home/huan/claude-bug-bounty/tools/report_generator.py#L317)
+
+FUNCTION:
+The current per-finding report builder
+
+CHANGE:
+Keep the current markdown output style, but feed it only from a normalized in-memory report record:
+- `title`
+- `severity`
+- `summary`
+- `evidence`
+- `references`
+- `affected_target`
+
+REASON:
+This reduces formatting drift and keeps the rendering layer dumb. Reporting should render prepared facts, not rediscover them while writing.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def render_finding_report(item: dict) -> str:
+    return f"""
+# {item['title']}
+
+Severity: {item['severity']}
+Target: {item['affected_target']}
+
+## Summary
+{item['summary']}
+
+## Evidence
+{item['evidence']}
+
+## References
+{chr(10).join(item['references'])}
+""".strip()
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/report_generator.py](/home/huan/claude-bug-bounty/tools/report_generator.py#L470)
+
+FUNCTION:
+Summary generation block
+
+CHANGE:
+Add an optional graph summary section sourced from the new memory graph, but keep it high-level and non-operational:
+- total hosts
+- total technologies
+- total findings
+- top affected targets
+
+REASON:
+This is the cleanest connection between the memory upgrade and reporting, and it stays reporting-only because it is descriptive, not planning-oriented.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def render_summary(report_data: dict, pattern_db=None) -> str:
+    graph_summary = ""
+    if pattern_db:
+        graph_summary = build_graph_summary(pattern_db)
+
+    return f"""
+# Report Summary - {report_data['target']}
+
+Generated: {report_data['generated_at']}
+
+## Severity Overview
+{format_severity_table(report_data['by_severity'])}
+
+## Coverage Overview
+{graph_summary}
+""".strip()
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tools/hunt.py](/home/huan/claude-bug-bounty/tools/hunt.py#L1468)
+
+FUNCTION:
+`generate_reports()`
+
+CHANGE:
+Do not change pipeline behavior. Only pass enough context into `report_generator.py` to let it optionally read graph-backed memory for summary sections.
+
+REASON:
+This keeps the reporting upgrade isolated to report generation and avoids altering scan or orchestration logic.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+success, output = run_cmd([
+    "python3",
+    script,
+    findings_dir,
+    "--memory-db",
+    os.path.join(BASE_DIR, "hunt-memory", "patterns.db"),
+])
+```
+
+FILE:
+[/home/huan/claude-bug-bounty/tests/test_report_generator.py](/home/huan/claude-bug-bounty/tests/test_report_generator.py)
+
+FUNCTION:
+New tests:
+`test_collect_report_data_groups_findings()`, `test_render_summary_handles_empty_graph()`, `test_render_finding_report_uses_structured_fields()`
+
+CHANGE:
+Add tests around the new report-data assembly layer, not just final markdown files.
+
+REASON:
+The reporting risk is usually incomplete or malformed structured inputs. Testing the intermediate report object gives better coverage than snapshotting full markdown only.
+
+MINIMAL CODE OR PSEUDOCODE:
+```python
+def test_render_summary_handles_empty_graph():
+    report_data = {
+        "target": "example.com",
+        "generated_at": "2026-04-09T00:00:00Z",
+        "by_severity": {"high": 1, "medium": 0, "low": 0, "info": 0},
+    }
+    text = render_summary(report_data, pattern_db=None)
+    assert "example.com" in text
+    assert "Severity Overview" in text
+```
+
+If you want, I can do the next pass as `memory only` or `reporting only` so it stays strictly one subsystem at a time.

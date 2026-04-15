@@ -18,7 +18,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8+-3776AB.svg?style=flat-square&logo=python&logoColor=white)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-129_passing-brightgreen.svg?style=flat-square)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-135_passing-brightgreen.svg?style=flat-square)](tests/)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-Plugin-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://claude.ai/claude-code)
 
 <br>
@@ -28,7 +28,7 @@
 <br>
 
 ```
-  13 commands  ·  7 AI agents  ·  8 skill domains
+  13 commands  ·  9 AI agents  ·  10 skill domains
   20 web2 vuln classes  ·  10 web3 bug classes
   Burp MCP  ·  HackerOne MCP  ·  Autonomous Mode
 ```
@@ -189,11 +189,13 @@ Each stage feeds the next. Claude orchestrates everything, or you run any stage 
 
 ## AI Agents
 
-7 specialized agents, each tuned for its role:
+9 specialized agents, each tuned for its role:
 
 | Agent | What It Does | Model |
 |:---|:---|:---|
 | **recon-agent** | Subdomain enum, live hosts, URL crawl, nuclei | Haiku *(fast)* |
+| **project-manager** | Session goal, hypotheses, dependency-aware task sequencing | Sonnet |
+| **researcher** | Program rules, prior art, tech clues, ranked hypotheses | Sonnet |
 | **report-writer** | Professional reports, impact-first, human tone | Opus *(quality)* |
 | **validator** | 7-Question Gate + 4-gate finding validation | Sonnet |
 | **web3-auditor** | 10-class contract audit + Foundry PoC stubs | Sonnet |
@@ -403,15 +405,15 @@ Wraps `learn.py` + HackerOne MCP + hunt memory:
 
 ```
 claude-bug-bounty/
-├── skills/                     8 skill domains (SKILL.md files)
+├── skills/                     10 skill domains (SKILL.md files)
 ├── commands/                   13 slash commands
-├── agents/                     7 specialized AI agents
+├── agents/                     9 specialized AI agents
 ├── tools/                      21 Python/shell tools
 ├── memory/                     Persistent hunt memory system
 ├── mcp/                        MCP server integrations
 │   ├── burp-mcp-client/        Burp Suite proxy
 │   └── hackerone-mcp/          HackerOne public API
-├── tests/                      129 tests
+├── tests/                      135 tests
 ├── rules/                      Always-active hunting + reporting rules
 ├── hooks/                      Session start/stop hooks
 ├── docs/                       Payload arsenal + technique guides

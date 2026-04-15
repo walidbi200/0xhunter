@@ -46,17 +46,142 @@ Requires: Ollama running locally (ollama serve)
 """
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import re
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+
+try:
+    from tools.recon_adapter import resolve_recon_files, get_live_hosts, get_subdomains
+    _ADAPTER_OK = True
+except ImportError:
+    _ADAPTER_OK = False
+
+# ── Load .env file automatically ─────────────────────────────────────────────
+def _load_dotenv():
+    """Load .env file from project root if it exists."""
+    env_path = Path(__file__).resolve().parent / ".env"
+    if env_path.exists():
+        for line in env_path.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" in line:
+                key, _, value = line.partition("=")
+                os.environ.setdefault(key.strip(), value.strip())
+
+_load_dotenv()
+
+
+FRAMEWORK_PLAYBOOKS: dict[str, dict[str, object]] = {
+    "spring_boot": {
+        "markers": ("spring", "actuator", "/mcd_crash_server/", "reporting-endpoints"),
+        "label": "Spring Boot / telemetry",
+        "priority": 14,
+    },
+    "nextcloud": {
+        "markers": ("nextcloud", "/status.php", "/ocs/v", "/remote.php/webdav"),
+        "label": "Nextcloud",
+        "priority": 13,
+    },
+    "saml_sso": {
+        "markers": ("saml", "entityid", "assertionconsumer", "metadata"),
+        "label": "SAML / SSO",
+        "priority": 13,
+    },
+    "beyondtrust": {
+        "markers": ("beyondtrust", "/nw", "bomgar"),
+        "label": "BeyondTrust",
+        "priority": 13,
+    },
+    "exchange": {
+        "markers": ("autodiscover", "microsoft exchange", "/ews/", "/owa/"),
+        "label": "Exchange",
+        "priority": 12,
+    },
+    "firebase": {
+        "markers": ("firebase", "firestore", "googleapis.com"),
+        "label": "Firebase",
+        "priority": 12,
+    },
+    "cloud_bucket": {
+        "markers": ("amazonaws.com", "s3.", "aliyuncs.com", "oss-", "cloudfront.net"),
+        "label": "Cloud bucket / object storage",
+        "priority": 12,
+    },
+}
+
+
+def infer_target_vertical(domain: str) -> str:
+    lowered = (domain or "").lower()
+    if any(token in lowered for token in ("bank", "wallet", "pay", "trade", "crypto", "coin", "treasury", "fintech")):
+        return "fintech"
+    if any(token in lowered for token in ("trip", "travel", "hotel", "flight", "booking")):
+        return "travel"
+    if any(token in lowered for token in ("gov", "gouv", "wien", "city", "municipal", "public")):
+        return "government"
+    if any(token in lowered for token in ("shop", "store", "cart", "retail", "louisvuitton", "fashion")):
+        return "ecommerce"
+    if any(token in lowered for token in ("eurid", "dns", "registry", "whois")):
+        return "dns_registry"
+    if any(token in lowered for token in ("health", "medical", "hospital", "gesund")):
+        return "health"
+    if any(token in lowered for token in ("support", "portal", "beyondtrust", "help")):
+        return "enterprise_support"
+    return "generic"
+
+
+def build_business_objects(vertical: str, observed_text: str = "") -> list[str]:
+    seed_map = {
+        "fintech": ["walletId", "portfolioId", "copyTradeId", "transferId", "paymentId", "accountId"],
+        "travel": ["bookingId", "orderId", "travelerId", "itineraryId", "paymentId", "reservationRef"],
+        "ecommerce": ["orderId", "cartId", "couponId", "returnId", "wishlistId", "profileId"],
+        "government": ["caseId", "profileId", "documentId", "deliveryUuid", "requestId", "fileUuid"],
+        "health": ["deliveryUuid", "patientId", "documentId", "caseId", "profileId", "fileUuid"],
+        "dns_registry": ["domainName", "zoneId", "contactId", "nameserverId", "registrantId"],
+        "enterprise_support": ["ticketId", "caseId", "sessionKey", "portalId", "companyId"],
+        "generic": ["userId", "profileId", "accountId", "objectId"],
+    }
+    seeds = list(seed_map.get(vertical, seed_map["generic"]))
+    matches = set(seeds)
+    observed = observed_text or ""
+    for candidate in re.findall(r'\b([A-Za-z][A-Za-z0-9_]{1,40}(?:Id|ID|Uuid|UUID|Ref|Key|Token))\b', observed):
+        matches.add(candidate)
+    for candidate in re.findall(r'"([A-Za-z][A-Za-z0-9_]{1,40})"\s*:', observed):
+        if re.search(r'(id|uuid|ref|token|key)$', candidate, re.IGNORECASE):
+            matches.add(candidate)
+    return sorted(matches)[:20]
+
+
+def seed_historical_win_patterns(vertical: str) -> list[str]:
+    common = [
+        "information_disclosure",
+        "metadata_exposure",
+        "version_disclosure",
+        "debug_or_dev_mode",
+        "enumeration",
+        "framework_specific_probe",
+        "client_config_leak",
+    ]
+    vertical_map = {
+        "travel": ["booking_logic", "telemetry_endpoint", "booking_object_idor"],
+        "fintech": ["jwt_misuse", "transfer_logic", "wallet_or_payment_idor"],
+        "ecommerce": ["order_or_cart_logic", "coupon_logic", "order_object_idor"],
+        "government": ["saml_metadata", "public_portal_enum", "document_delivery_uuid"],
+        "health": ["document_exchange", "delivery_uuid", "metadata_exposure"],
+        "dns_registry": ["whois_handling", "dns_metadata", "infra_config_leak"],
+        "enterprise_support": ["portal_config_leak", "websocket_exposure", "identity_misconfig"],
+    }
+    return common + vertical_map.get(vertical, [])
 
 try:
     import ollama as _ollama_lib
@@ -67,26 +192,27 @@ except ImportError:
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
 
 # ── Multi-provider LLM client ──────────────────────────────────────────────────
-# Wraps Ollama, Claude, OpenAI, Grok behind a single .chat() interface.
+# Wraps Ollama, Claude, OpenAI, Grok, and OpenRouter behind a single .chat() interface.
 
 class LLMClient:
     """
-    Unified chat interface for Ollama, Claude, OpenAI, and Grok.
+    Unified chat interface for Ollama, Claude, OpenAI, Grok, and OpenRouter.
 
     Usage:
-        client = LLMClient()          # auto-detect provider
-        client = LLMClient("claude")  # force Claude API
+        client = LLMClient()              # auto-detect provider
+        client = LLMClient("openrouter")  # force OpenRouter
         reply  = client.chat(model, system_prompt, user_prompt, max_tokens=2000)
     """
 
-    PROVIDER_PRIORITY = ["ollama", "claude", "openai", "grok"]
+    PROVIDER_PRIORITY = ["openrouter", "ollama", "claude", "openai", "grok"]
 
     # Default models per provider
     DEFAULT_MODELS = {
-        "claude":  "claude-sonnet-4-6",
-        "openai":  "gpt-4o",
-        "grok":    "grok-2-latest",
-        "ollama":  None,  # resolved dynamically
+        "openrouter": "nvidia/nemotron-3-super-120b-a12b:free",
+        "claude":     "claude-sonnet-4-6",
+        "openai":     "gpt-4o",
+        "grok":       "grok-2-latest",
+        "ollama":     None,  # resolved dynamically
     }
 
     def __init__(self, provider: str | None = None):
@@ -107,8 +233,8 @@ class LLMClient:
                 self._init_provider(p)
                 if self.available:
                     return p
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"{DIM}[Brain] Provider '{p}' detection failed: {e}{NC}", flush=True)
         return "ollama"
 
     def _init_provider(self, provider: str) -> None:
@@ -123,6 +249,29 @@ class LLMClient:
                 self.description = f"Ollama @ {OLLAMA_HOST}"
             except Exception:
                 pass
+
+        elif provider == "openrouter":
+            key = os.environ.get("OPENROUTER_API_KEY", "")
+            if not key:
+                return
+            # Use requests if available, otherwise fall back to urllib (built-in)
+            try:
+                import requests
+                self._http = requests.Session()
+                self._http.headers.update({
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "HTTP-Referer": "https://github.com/shuvonsec/claude-bug-bounty",
+                    "X-Title": "Claude Bug Bounty Agent",
+                })
+                self._use_urllib = False
+            except ImportError:
+                self._http = None
+                self._use_urllib = True
+            self._openrouter_key = key
+            self._openrouter_base = "https://openrouter.ai/api/v1"
+            self.available   = True
+            self.description = "OpenRouter API"
 
         elif provider == "claude":
             key = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -169,19 +318,31 @@ class LLMClient:
 
     def chat(self, model: str | None, system: str, user: str,
              max_tokens: int = 4000, temperature: float = 0.1) -> str:
-        """Send a chat request; return the assistant reply as a string."""
+        """Send a chat request; return the assistant reply as a string.
+        Retries up to 3 times on 429 rate limits (common with free-tier models).
+        """
         if not self.available:
             return ""
-        try:
-            if self.provider == "ollama":
-                return self._chat_ollama(model, system, user, max_tokens, temperature)
-            elif self.provider == "claude":
-                return self._chat_claude(model, system, user, max_tokens, temperature)
-            elif self.provider in ("openai", "grok"):
-                return self._chat_openai_compat(model, system, user, max_tokens, temperature)
-        except Exception as e:
-            print(f"{YELLOW}[Brain/{self.provider}] chat error: {e}{NC}", flush=True)
-            return ""
+
+        max_retries = 3
+        for attempt in range(max_retries + 1):
+            try:
+                if self.provider == "ollama":
+                    return self._chat_ollama(model, system, user, max_tokens, temperature)
+                elif self.provider == "claude":
+                    return self._chat_claude(model, system, user, max_tokens, temperature)
+                elif self.provider in ("openai", "grok", "openrouter"):
+                    return self._chat_openai_compat(model, system, user, max_tokens, temperature)
+            except Exception as e:
+                err_str = str(e)
+                # Retry on 429 rate limit
+                if "429" in err_str and attempt < max_retries:
+                    wait = 2 ** (attempt + 1)  # 2s, 4s, 8s
+                    print(f"{YELLOW}[Brain/{self.provider}] Rate limited (429). Retrying in {wait}s... ({attempt+1}/{max_retries}){NC}", flush=True)
+                    time.sleep(wait)
+                    continue
+                print(f"{YELLOW}[Brain/{self.provider}] chat error: {e}{NC}", flush=True)
+                return ""
         return ""
 
     def _chat_ollama(self, model, system, user, max_tokens, temperature) -> str:
@@ -215,15 +376,40 @@ class LLMClient:
 
     def _chat_openai_compat(self, model, system, user, max_tokens, temperature) -> str:
         import json as _json
-        base = self._grok_base if self.provider == "grok" else self._openai_base
+        if self.provider == "grok":
+            base = self._grok_base
+        elif self.provider == "openrouter":
+            base = self._openrouter_base
+        else:
+            base = self._openai_base
         m    = model or self.DEFAULT_MODELS[self.provider]
         body = {"model": m, "max_tokens": max_tokens, "temperature": temperature,
                 "messages": [{"role": "system", "content": system},
                              {"role": "user",   "content": user}]}
-        r = self._http.post(f"{base}/chat/completions",
-                            data=_json.dumps(body), timeout=120)
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"].strip()
+
+        if self._http is not None:
+            # requests library available
+            r = self._http.post(f"{base}/chat/completions",
+                                data=_json.dumps(body), timeout=180)
+            r.raise_for_status()
+            content = r.json()["choices"][0]["message"].get("content") or ""
+            return content.strip()
+        else:
+            # urllib fallback (no requests installed)
+            import urllib.request
+            url = f"{base}/chat/completions"
+            data = _json.dumps(body).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {getattr(self, '_openrouter_key', '')}",
+                "HTTP-Referer": "https://github.com/shuvonsec/claude-bug-bounty",
+                "X-Title": "Claude Bug Bounty Agent",
+            }
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                result = _json.loads(resp.read().decode("utf-8"))
+            content = result["choices"][0]["message"].get("content") or ""
+            return content.strip()
 
     def list_models(self) -> list[str]:
         """List available models for the current provider."""
@@ -232,6 +418,12 @@ class LLMClient:
                 return [m.model for m in self._ollama.list().models]
             except Exception:
                 return []
+        elif self.provider == "openrouter":
+            return [
+                "stepfun/step-3.5-flash:free",
+                "nvidia/nemotron-3-super-120b-a12b:free",
+                "qwen/qwen3-coder:free",
+            ]
         elif self.provider == "claude":
             return ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"]
         elif self.provider == "openai":
@@ -239,6 +431,89 @@ class LLMClient:
         elif self.provider == "grok":
             return ["grok-2-latest", "grok-3-mini", "grok-3"]
         return []
+
+
+# ── Model Router ──────────────────────────────────────────────────────────────
+# Routes each task to the right model tier: fast, balanced, or quality.
+
+class ModelRouter:
+    """
+    Routes tasks to the appropriate model based on tier.
+
+    Tiers:
+      fast     — quick decisions, triage, scope checks  → Step 3.5 Flash
+      balanced — analysis, chain building, JS review    → Nemotron 3 Super
+      quality  — report writing, exploit code           → Qwen3 Coder 480B
+    """
+
+    # Task → tier mapping
+    TASK_TIERS: dict[str, str] = {
+        # Fast tier — high volume, simple decisions
+        "triage":           "fast",
+        "next_action":      "fast",
+        "scope_check":      "fast",
+        "watchdog_status":  "fast",
+        "phase_complete":   "fast",
+
+        # Balanced tier — complex analysis
+        "recon_analysis":   "balanced",
+        "scan_interpret":   "balanced",
+        "chain_builder":    "balanced",
+        "js_analysis":      "balanced",
+        "watchdog_diagnose": "balanced",
+
+        # Quality tier — high-stakes output
+        "report_writer":    "quality",
+        "exploit_finding":  "quality",
+        "scan_plan":        "quality",
+        "full_pipeline":    "quality",
+    }
+
+    # Provider → tier → model
+    PROVIDER_MODELS: dict[str, dict[str, str]] = {
+        "openrouter": {
+            "fast":     "stepfun/step-3.5-flash:free",
+            "balanced": "nvidia/nemotron-3-super-120b-a12b:free",
+            "quality":  "qwen/qwen3-coder:free",
+        },
+        "claude": {
+            "fast":     "claude-haiku-4-5-20251001",
+            "balanced": "claude-sonnet-4-6",
+            "quality":  "claude-opus-4-6",
+        },
+        "openai": {
+            "fast":     "gpt-4o-mini",
+            "balanced": "gpt-4o",
+            "quality":  "o1",
+        },
+        "grok": {
+            "fast":     "grok-3-mini",
+            "balanced": "grok-2-latest",
+            "quality":  "grok-3",
+        },
+    }
+
+    def __init__(self, provider: str):
+        self.provider = provider
+
+    def pick(self, task: str) -> str | None:
+        """Pick the right model for a task. Returns model ID or None."""
+        tier = self.TASK_TIERS.get(task, "balanced")
+        provider_map = self.PROVIDER_MODELS.get(self.provider, {})
+        return provider_map.get(tier)
+
+    def tier_for(self, task: str) -> str:
+        return self.TASK_TIERS.get(task, "balanced")
+
+    def describe(self) -> str:
+        provider_map = self.PROVIDER_MODELS.get(self.provider, {})
+        if not provider_map:
+            return f"(no routing for {self.provider})"
+        lines = []
+        for tier, model in provider_map.items():
+            tasks = [t for t, ti in self.TASK_TIERS.items() if ti == tier]
+            lines.append(f"  {tier:9s} → {model}  ({', '.join(tasks[:3])}...)")
+        return "\n".join(lines)
 
 # Model preference order — first available wins
 MODEL_PRIORITY = [
@@ -385,6 +660,20 @@ class Brain:
     """
 
     def __init__(self, model: str = None, provider: str | None = None):
+        self.target_context = ""
+        self.current_target = ""
+        self.current_tech_stack: list[str] = []
+        self.current_auth_type = "unknown"
+        self.current_profile = "generic"
+        self.current_target_vertical = "generic"
+        self.current_business_objects: list[str] = []
+        self.current_framework_signals: list[str] = []
+        self.current_guarded_classes: list[str] = []
+        self.current_historical_win_pattern: list[str] = []
+        self.session_goal = ""
+        self._visited_ledger: dict[str, set[str]] = {}
+        self._progress_scores: list[int] = []
+        self._rotation_clock = time.monotonic()
         self._llm = LLMClient(provider or os.environ.get("BRAIN_PROVIDER"))
 
         if not self._llm.available:
@@ -392,9 +681,13 @@ class Brain:
             self.enabled = False
             self.model   = None
             self.client  = None
+            self.router  = None
             return
 
-        # Resolve model name
+        # ── Model Router (task-aware model selection) ─────────────────────
+        self.router = ModelRouter(self._llm.provider)
+
+        # Resolve default model name
         if self._llm.provider == "ollama":
             self.model = _pick_model(model)
             if not self.model:
@@ -403,10 +696,14 @@ class Brain:
                 return
             self.client = self._llm._ollama  # backward compat for code that uses self.client
             self.triage_model = _pick_triage_model() or self.model
+        elif self._llm.provider == "openrouter":
+            self.model        = self.router.pick("recon_analysis")  # balanced default
+            self.triage_model = self.router.pick("triage")          # fast for triage
+            self.client       = None
         else:
             self.model        = model or LLMClient.DEFAULT_MODELS.get(self._llm.provider)
             self.triage_model = self.model
-            self.client       = None  # not used for cloud providers
+            self.client       = None
 
         triage_note = (
             f" | triage: {BOLD}{self.triage_model}{NC}{GREEN}"
@@ -414,6 +711,10 @@ class Brain:
         )
         self.enabled = True
         print(f"{GREEN}[+] Brain online — {self._llm.description} | model: {BOLD}{self.model}{NC}{GREEN}{triage_note}{NC}")
+
+        # Show routing table for OpenRouter
+        if self._llm.provider == "openrouter" and self.router:
+            print(f"{DIM}[Brain] Model routing:\n{self.router.describe()}{NC}")
 
         # Pre-warm for Ollama only (cloud APIs have no cold-start issue)
         if self._llm.provider == "ollama":
@@ -427,6 +728,192 @@ class Brain:
                 print(f"{GREEN}[Brain] Model loaded — ready.{NC}", flush=True)
             except Exception as warm_exc:
                 print(f"{YELLOW}[Brain] Pre-warm failed (non-fatal): {warm_exc}{NC}", flush=True)
+
+    def set_target(self, target: str, tech_stack: list[str] | None = None,
+                   auth_type: str = "unknown", profile: str = "generic",
+                   session_goal: str = "", target_vertical: str = "generic",
+                   business_objects: list[str] | None = None,
+                   framework_signals: list[str] | None = None,
+                   guarded_classes: list[str] | None = None,
+                   historical_win_pattern: list[str] | None = None) -> None:
+        tech_stack = [t.strip() for t in (tech_stack or []) if t and t.strip()]
+        self.current_target = target.strip()
+        self.current_tech_stack = tech_stack[:12]
+        self.current_auth_type = (auth_type or "unknown").strip()
+        self.current_profile = (profile or "generic").strip()
+        self.current_target_vertical = (target_vertical or infer_target_vertical(self.current_target)).strip() or "generic"
+        self.current_business_objects = [item.strip() for item in (business_objects or []) if item and item.strip()][:20]
+        self.current_framework_signals = [item.strip() for item in (framework_signals or []) if item and item.strip()][:12]
+        self.current_guarded_classes = [item.strip() for item in (guarded_classes or []) if item and item.strip()][:12]
+        self.current_historical_win_pattern = [item.strip() for item in (historical_win_pattern or []) if item and item.strip()][:20]
+        self.session_goal = (
+            session_goal.strip()
+            if session_goal and session_goal.strip()
+            else f"focus on {self.current_profile}-specific vulnerability classes"
+        )
+        tech_label = ", ".join(self.current_tech_stack) if self.current_tech_stack else "unknown"
+        vertical_label = self.current_target_vertical or "generic"
+        business_label = ", ".join(self.current_business_objects) if self.current_business_objects else "none"
+        framework_label = ", ".join(self.current_framework_signals) if self.current_framework_signals else "none"
+        guarded_label = ", ".join(self.current_guarded_classes) if self.current_guarded_classes else "none"
+        wins_label = ", ".join(self.current_historical_win_pattern) if self.current_historical_win_pattern else "none"
+        self.target_context = (
+            f"CURRENT TARGET: {self.current_target}\n"
+            f"TECH STACK: {tech_label}\n"
+            f"AUTH TYPE: {self.current_auth_type}\n"
+            f"TARGET PROFILE: {self.current_profile}\n"
+            f"TARGET VERTICAL: {vertical_label}\n"
+            f"BUSINESS OBJECTS: {business_label}\n"
+            f"FRAMEWORK SIGNALS: {framework_label}\n"
+            f"GUARDED CLASSES: {guarded_label}\n"
+            f"HISTORICAL WINS: {wins_label}\n"
+            f"SESSION GOAL: {self.session_goal}"
+        )
+
+    def _detect_framework_signals(self, *samples: str) -> list[str]:
+        observed = "\n".join(sample for sample in samples if sample)
+        lowered = observed.lower()
+        found: list[str] = []
+        for spec in FRAMEWORK_PLAYBOOKS.values():
+            if any(marker in lowered for marker in spec.get("markers", ())):
+                label = str(spec.get("label", "")).strip()
+                if label and label not in found:
+                    found.append(label)
+        return found[:12]
+
+    def _detect_guarded_classes(self, *samples: str) -> list[str]:
+        text = "\n".join(sample for sample in samples if sample).lower()
+        guarded: list[str] = []
+        
+        if "429" in text or "rate limit" in text or "too many requests" in text:
+            guarded.append("rate_limited")
+            
+        try:
+            import sys
+            from pathlib import Path
+            tools_path = str(Path(__file__).parent / "tools")
+            if tools_path not in sys.path:
+                sys.path.insert(0, tools_path)
+            from waf_detect import detect_waf
+            
+            # Use empty headers dict since we're just checking raw text combined buffer
+            waf = detect_waf({}, text)
+            if waf:
+                guarded.append(f"waf_blocked_{waf}")
+                guarded.append("waf_blocked")
+        except Exception:
+            waf = None
+            
+        if not guarded.count("waf_blocked") and ("waf" in text or "access denied" in text or "blocked" in text or "forbidden" in text):
+            guarded.append("waf_blocked")
+            
+        if (
+            "401" in text
+            or "403" in text
+            or "unauthorized" in text
+            or "login required" in text
+            or "authentication required" in text
+            or "auth required" in text
+        ):
+            guarded.append("auth_required")
+            
+        if "captcha" in text:
+            guarded.append("captcha_blocked")
+            
+        return guarded[:8]
+
+    def _derive_target_parity(self, target: str, *samples: str) -> dict[str, object]:
+        combined = "\n".join(sample for sample in samples if sample)
+        vertical = infer_target_vertical(target)
+        return {
+            "target_vertical": vertical,
+            "business_objects": build_business_objects(vertical, combined),
+            "framework_signals": self._detect_framework_signals(combined),
+            "guarded_classes": self._detect_guarded_classes(combined),
+            "historical_win_pattern": seed_historical_win_patterns(vertical),
+        }
+
+    def should_skip(self, tool: str, args: str) -> bool:
+        digest = hashlib.sha256(args.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        seen = self._visited_ledger.setdefault(tool, set())
+        if digest in seen:
+            return True
+        seen.add(digest)
+        return False
+
+    def record_progress(self, produced_signal: bool) -> bool:
+        self._progress_scores.append(1 if produced_signal else 0)
+        if len(self._progress_scores) > 3:
+            self._progress_scores.pop(0)
+        return len(self._progress_scores) == 3 and sum(self._progress_scores) == 0
+
+    def check_rotation_clock(self) -> bool:
+        return (time.monotonic() - self._rotation_clock) > 1200
+
+    def reset_rotation_clock(self) -> None:
+        self._rotation_clock = time.monotonic()
+
+    def _compose_system_prompt(self) -> str:
+        if self.target_context:
+            return BRAIN_SYSTEM + "\n\n" + self.target_context
+        return BRAIN_SYSTEM
+
+    def _compose_user_prompt(self, user_prompt: str) -> str:
+        if self.target_context:
+            return self.target_context + "\n---\n" + user_prompt
+        return user_prompt
+
+    def _infer_tech_stack(self, *samples: str) -> list[str]:
+        techs: list[str] = []
+        seen: set[str] = set()
+        for sample in samples:
+            if not sample:
+                continue
+            for raw in re.findall(r"\[([^\]]+)\]", sample):
+                for item in raw.split(","):
+                    clean = item.strip()
+                    if not clean or len(clean) < 2:
+                        continue
+                    if clean.isdigit() or clean.startswith("http"):
+                        continue
+                    key = clean.lower()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    techs.append(clean)
+        return techs[:12]
+
+    def _infer_auth_type(self, *samples: str) -> str:
+        text = " ".join(s.lower() for s in samples if s)
+        if any(token in text for token in ("jwt", "bearer", "oauth", "saml", "mfa", "login", "signin", "authenticated", "session")):
+            return "authenticated or mixed-auth surface"
+        if any(token in text for token in ("public api", "unauth", "anonymous", "without auth")):
+            return "partially unauthenticated surface"
+        return "unknown or public web surface"
+
+    def _infer_profile(self, target: str, analysis: str = "", *samples: str) -> str:
+        text = " ".join(s.lower() for s in ((analysis,) + samples) if s)
+        host_count = len(set(re.findall(r"https?://([^/\s]+)", " ".join(samples))))
+        if any(token in text for token in ("graphql", "openapi", "api endpoint", "/api/", "swagger")):
+            return "api-heavy target"
+        if host_count > 5 or "subdomain" in text:
+            return "multi-host public application"
+        if target.count(".") >= 2:
+            return "single-host web application"
+        return "general web application"
+
+    def _command_produced_signal(self, rc: int, stdout: str, stderr: str) -> bool:
+        combined = f"{stdout}\n{stderr}".lower()
+        if any(token in combined for token in (
+            "confirmed", "uid=", "vulnerable", "exposed", "token", "secret",
+            "callback", "interactsh", "leaked", "200 ok", "201 created",
+        )):
+            return True
+        if rc != 0:
+            return False
+        if any(token in combined for token in ("404", "not found", "timed out", "forbidden", "unauthorized")):
+            return False
+        return bool((stdout or "").strip())
 
     def phase_start(self, phase: str, detail: str = "") -> None:
         """Print a visible banner so the user knows brain is watching this phase."""
@@ -475,34 +962,54 @@ Respond in 2 short bullets only:
 
 Keep it under 80 words total."""
 
-        return self._stream(prompt, f"Phase Complete → {phase}", max_tokens=140)
+        return self._stream(prompt, f"Phase Complete → {phase}", max_tokens=140, task="phase_complete")
 
     # ── Internal streaming helper ──────────────────────────────────────────────
-    def _stream_fast(self, user_prompt: str, label: str, max_tokens: int = 1500) -> str:
-        """Stream using the fast triage model (BaronLLM if installed)."""
+    def _stream_fast(self, user_prompt: str, label: str, max_tokens: int = 1500,
+                     task: str | None = None) -> str:
+        """Stream using the fast triage model."""
         orig = self.model
         self.model = self.triage_model
-        result = self._stream(user_prompt, label, max_tokens)
+        result = self._stream(user_prompt, label, max_tokens, task=task)
         self.model = orig
         return result
 
-    def _stream(self, user_prompt: str, label: str, max_tokens: int = MAX_RESP) -> str:
-        """Call the active LLM provider, print response live (Ollama streams; cloud APIs print after)."""
+    def _stream(self, user_prompt: str, label: str, max_tokens: int = MAX_RESP,
+                task: str | None = None) -> str:
+        """Call the active LLM provider, print response live (Ollama streams; cloud APIs print after).
+
+        Args:
+            task: Optional task name for model routing (e.g. 'triage', 'report_writer').
+                  If provided, the router picks the best model for this task.
+        """
         if not self.enabled:
             return ""
 
-        print(f"\n{MAGENTA}{BOLD}[BRAIN/{self._llm.provider.upper()}/{self.model}] {label}{NC}")
+        # ── Route to the right model for this task ────────────────────────
+        active_model = self.model  # default
+        if task and self.router:
+            routed = self.router.pick(task)
+            if routed:
+                active_model = routed
+
+        tier_tag = ""
+        if task and self.router:
+            tier_tag = f" [{self.router.tier_for(task)}]"
+
+        print(f"\n{MAGENTA}{BOLD}[BRAIN/{self._llm.provider.upper()}/{active_model}{tier_tag}] {label}{NC}")
         print(f"{DIM}{'─'*60}{NC}")
 
         full_text = ""
         try:
+            system_prompt = self._compose_system_prompt()
+            effective_user_prompt = self._compose_user_prompt(user_prompt)
             if self._llm.provider == "ollama":
                 # Streaming path — Ollama supports token-by-token streaming
                 stream = self.client.chat(
-                    model=self.model,
+                    model=active_model,
                     messages=[
-                        {"role": "system", "content": BRAIN_SYSTEM},
-                        {"role": "user",   "content": user_prompt},
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user",   "content": effective_user_prompt},
                     ],
                     stream=True,
                     options={
@@ -517,9 +1024,9 @@ Keep it under 80 words total."""
                     print(token, end="", flush=True)
                     full_text += token
             else:
-                # Non-streaming path for cloud providers
+                # Non-streaming path for cloud providers (OpenRouter, Claude, OpenAI, Grok)
                 full_text = self._llm.chat(
-                    self.model, BRAIN_SYSTEM, user_prompt,
+                    active_model, system_prompt, effective_user_prompt,
                     max_tokens=max_tokens, temperature=0.3,
                 )
                 print(full_text, flush=True)
@@ -814,6 +1321,89 @@ Keep it under 80 words total."""
             return None, "msfconsole -x commands must exit cleanly"
         return clean, ""
 
+    def _execute_allowlisted_command(self, cmd: str, allowed_tools: set[str],
+                                     timeout: int = 90) -> tuple[int, str, str]:
+        dangerous_metachar = re.compile(r'[;&`$()><\\]')
+        blocked_args = (
+            "rm ", "dd ", "mkfs", "/etc/passwd", "/etc/shadow",
+            "authorized_keys", "known_hosts", "--exec", "-exec",
+            "eval(", "exec(", "import os", "subprocess", "python -c", "python3 -c",
+        )
+
+        segments = [segment.strip() for segment in cmd.split("|")]
+        if not segments or any(not segment for segment in segments):
+            return -1, "", "Invalid pipeline command."
+
+        parsed_segments: list[tuple[str, list[str]]] = []
+        for segment in segments:
+            if dangerous_metachar.search(segment):
+                return -1, "", "Command contains dangerous shell metacharacters."
+            try:
+                parts = shlex.split(segment)
+            except ValueError:
+                return -1, "", "Could not parse command safely."
+            if not parts:
+                return -1, "", "Empty command segment."
+            tool_name = parts[0].split("/")[-1]
+            if tool_name not in allowed_tools:
+                return -1, "", f"Tool `{tool_name}` is not in the allowed list."
+            lower_segment = segment.lower()
+            blocked_pattern = next((blocked for blocked in blocked_args if blocked in lower_segment), "")
+            if blocked_pattern:
+                return -1, "", f"Command contains blocked pattern `{blocked_pattern}`."
+            parsed_segments.append((tool_name, parts))
+
+        for tool_name, _ in parsed_segments:
+            if tool_name not in {"curl", "dig", "nslookup", "whois", "host", "openssl", "wget"}:
+                self.ensure_tool(tool_name)
+
+        env = {
+            **os.environ,
+            "PATH": f"{os.path.expanduser('~/go/bin')}:{os.environ.get('PATH', '')}",
+        }
+        processes: list[subprocess.Popen] = []
+        prev_stdout = None
+        try:
+            for idx, (_, parts) in enumerate(parsed_segments):
+                proc = subprocess.Popen(
+                    parts,
+                    stdin=prev_stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    start_new_session=(idx == 0),
+                )
+                if prev_stdout is not None:
+                    prev_stdout.close()
+                prev_stdout = proc.stdout
+                processes.append(proc)
+
+            stdout, last_stderr = processes[-1].communicate(timeout=timeout)
+            stderr_chunks: list[str] = []
+            for proc in processes[:-1]:
+                proc.wait(timeout=5)
+                if proc.stderr:
+                    stderr_chunks.append(proc.stderr.read())
+            if last_stderr:
+                stderr_chunks.append(last_stderr)
+            rc = next((proc.returncode for proc in processes if proc.returncode not in (0, None)), processes[-1].returncode or 0)
+            return rc, (stdout or "")[:8000], "\n".join(chunk for chunk in stderr_chunks if chunk)[:2000]
+        except subprocess.TimeoutExpired:
+            for proc in processes:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+            return -1, "", f"Command timed out after {timeout}s"
+        except FileNotFoundError as exc:
+            return -1, "", f"Tool not found: {exc}"
+        except Exception as exc:
+            return -1, "", str(exc)
+
     # ─────────────────────────────────────────────────────────────────────────
     # Phase 1 — Recon Analysis
     # ─────────────────────────────────────────────────────────────────────────
@@ -891,6 +1481,32 @@ Keep it under 80 words total."""
         if session_id:
             session_session_path = repo_root / "targets" / target / "sessions" / session_id / "autonomous_session.json"
         autonomous_session = self._read_file_sample(str(session_session_path), 2500)
+        tech_stack = self._infer_tech_stack(httpx_sample, priority_json, openapi_summary)
+        auth_type = self._infer_auth_type(openapi_summary, attack_surface, autonomous_session, api_endpoints)
+        profile = self._infer_profile(target, attack_surface, httpx_sample, openapi_summary, api_endpoints)
+        parity = self._derive_target_parity(
+            target,
+            attack_surface,
+            openapi_summary,
+            httpx_sample,
+            api_endpoints,
+            interesting_params,
+            autonomous_session,
+            priority_json,
+            js_secrets,
+        )
+        self.set_target(
+            target=target,
+            tech_stack=tech_stack,
+            auth_type=auth_type,
+            profile=profile,
+            session_goal="focus on target-specific high-impact vulnerability classes",
+            target_vertical=str(parity["target_vertical"]),
+            business_objects=list(parity["business_objects"]),
+            framework_signals=list(parity["framework_signals"]),
+            guarded_classes=list(parity["guarded_classes"]),
+            historical_win_pattern=list(parity["historical_win_pattern"]),
+        )
 
         prompt = f"""I just completed recon on target: {target}
 
@@ -908,6 +1524,21 @@ Keep it under 80 words total."""
 
 ## Autonomous session state
 {autonomous_session or "(not available)"}
+
+## Target vertical
+{parity["target_vertical"]}
+
+## Business objects to prioritize
+{", ".join(parity["business_objects"]) or "(none)"}
+
+## Framework signals
+{", ".join(parity["framework_signals"]) or "(none)"}
+
+## Guarded classes
+{", ".join(parity["guarded_classes"]) or "(none)"}
+
+## Historical win priorities
+{", ".join(parity["historical_win_pattern"][:10]) or "(none)"}
 
 ## Live hosts sample (httpx with tech detection)
 {httpx_sample or "(empty)"}
@@ -959,7 +1590,7 @@ appear verbatim in the data sections above. Do NOT invent, guess, or fabricate
 endpoints, URLs, APIs, credentials, or findings. If the data shows "(none)" or
 "(empty)", state that explicitly and do not substitute hypothetical examples."""
 
-        result = self._stream(prompt, f"Recon Analysis → {target}", MAX_RESP)
+        result = self._stream(prompt, f"Recon Analysis → {target}", MAX_RESP, task="recon_analysis")
         self._save_analysis(recon_dir, "01_recon_analysis.md", result)
         return result
 
@@ -1039,7 +1670,7 @@ appear verbatim in the raw tool output above. Do NOT invent endpoints, user IDs,
 API routes, or vulnerabilities that are absent from the data. If all categories
 show "(none)" or are empty, answer "No findings — nothing to interpret." and stop."""
 
-        result = self._stream(prompt, f"Scan Interpretation → {target}", MAX_RESP)
+        result = self._stream(prompt, f"Scan Interpretation → {target}", MAX_RESP, task="scan_interpret")
         self._save_analysis(findings_dir, "02_scan_interpretation.md", result)
         return result
 
@@ -1114,7 +1745,7 @@ CRITICAL GROUNDING RULE: Only build chains from findings that exist in the data
 above. If all finding fields show "(none)", respond "No findings to chain." and stop.
 Do NOT fabricate hypothetical chains using invented endpoints or made-up evidence."""
 
-        result = self._stream(prompt, f"Chain Builder → {target}", MAX_RESP)
+        result = self._stream(prompt, f"Chain Builder → {target}", MAX_RESP, task="chain_builder")
         self._save_analysis(findings_dir, "03_exploit_chains.md", result)
         return result
 
@@ -1189,7 +1820,7 @@ Rules:
 - Steps must be copy-paste reproducible
 - Don't overclaim severity"""
 
-        result = self._stream(prompt, f"Report Writer → {target}", MAX_RESP_REPORT)
+        result = self._stream(prompt, f"Report Writer → {target}", MAX_RESP_REPORT, task="report_writer")
         if not result.strip():
             result = "NO_REPORTS"
         result = self._ground_report_output(result, evidence)
@@ -1235,7 +1866,7 @@ As a penetration tester I need:
 
 Be concise. Flag only what's actually interesting."""
 
-        result = self._stream(prompt, f"JS Analysis → {url or 'file'}", MAX_RESP)
+        result = self._stream(prompt, f"JS Analysis → {url or 'file'}", MAX_RESP, task="js_analysis")
         return result
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1279,7 +1910,7 @@ VERDICT REASONING: Why this verdict in 2-3 sentences
 IF CHAIN: What other finding would elevate this to SUBMIT?
 IF DROP: What would need to change for this to become viable?"""
 
-        result = self._stream_fast(prompt, "Finding Triage", 1000)
+        result = self._stream_fast(prompt, "Finding Triage", 1000, task="triage")
 
         verdict = "UNKNOWN"
         for line in result.splitlines():
@@ -1321,7 +1952,7 @@ Give me:
 5. IF IT SUCCEEDS — What to do immediately after
 6. IF IT FAILS — What that tells me and what to try instead"""
 
-        result = self._stream_fast(prompt, f"Next Action → {phase}", 1500)
+        result = self._stream_fast(prompt, f"Next Action → {phase}", 1500, task="next_action")
         return result
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1517,7 +2148,7 @@ PATH ISSUE: <yes/no + one sentence>
 NEXT ACTION: <one concrete action>
 """
 
-        return self._stream(prompt, f"WATCHDOG DIAGNOSE — {phase} ({stale_secs}s stale)", max_tokens=300)
+        return self._stream(prompt, f"WATCHDOG DIAGNOSE — {phase} ({stale_secs}s stale)", max_tokens=300, task="watchdog_diagnose")
 
     def watchdog_kill(self, phase: str, pid: int, stale_secs: int) -> str:
         """Ask brain to assess whether killing a stuck process is appropriate."""
@@ -1686,29 +2317,54 @@ NEXT ACTION: <one concrete action>
         """Stream a response from a full message history (multi-turn)."""
         if not self.enabled:
             return ""
-        print(f"\n{MAGENTA}{BOLD}[BRAIN/{self.model}] {label}{NC}")
+        active_model = self.router.pick("exploit_finding") if self.router else self.model
+        active_model = active_model or self.model
+        print(f"\n{MAGENTA}{BOLD}[BRAIN/{active_model}] {label}{NC}")
         print(f"{DIM}{'─'*60}{NC}")
         full_text = ""
         try:
-            stream = self.client.chat(
-                model=self.model,
-                messages=messages,
-                stream=True,
-                options={
-                    "num_predict": max_tokens,
-                    "temperature": 0.25,
-                    "top_p": 0.9,
-                    "num_ctx": MAX_CTX,
-                    "stop": [
-                        "I cannot assist", "I'm unable to help",
-                        "ethical implications", "without proper authorization",
-                    ],
-                },
-            )
-            for chunk in stream:
-                token = chunk["message"]["content"]
-                print(token, end="", flush=True)
-                full_text += token
+            if self._llm.provider == "ollama":
+                history_messages = list(messages)
+                if history_messages and history_messages[0].get("role") == "system":
+                    history_messages[0] = {
+                        "role": "system",
+                        "content": self._compose_system_prompt(),
+                    }
+                elif self.target_context:
+                    history_messages = [{"role": "system", "content": self._compose_system_prompt()}] + history_messages
+                stream = self.client.chat(
+                    model=active_model,
+                    messages=history_messages,
+                    stream=True,
+                    options={
+                        "num_predict": max_tokens,
+                        "temperature": 0.25,
+                        "top_p": 0.9,
+                        "num_ctx": MAX_CTX,
+                        "stop": [
+                            "I cannot assist", "I'm unable to help",
+                            "ethical implications", "without proper authorization",
+                        ],
+                    },
+                )
+                for chunk in stream:
+                    token = chunk["message"]["content"]
+                    print(token, end="", flush=True)
+                    full_text += token
+            else:
+                transcript_parts = []
+                for msg in messages:
+                    if msg.get("role") == "system":
+                        continue
+                    transcript_parts.append(f"{msg.get('role', 'user').upper()}:\n{msg.get('content', '')}")
+                full_text = self._llm.chat(
+                    active_model,
+                    self._compose_system_prompt(),
+                    "\n\n".join(transcript_parts),
+                    max_tokens=max_tokens,
+                    temperature=0.25,
+                )
+                print(full_text, flush=True)
         except Exception as exc:
             print(f"\n{YELLOW}[!] Brain error: {exc}{NC}")
         print(f"\n{DIM}{'─'*60}{NC}\n")
@@ -1751,8 +2407,23 @@ NEXT ACTION: <one concrete action>
         if not self.enabled:
             return ""
 
+        target_host = urlsplit(target_url).netloc or target_url
+        parity = self._derive_target_parity(target_host, extra_context, evidence)
+        self.set_target(
+            target=target_host,
+            tech_stack=self._infer_tech_stack(extra_context, evidence),
+            auth_type=self._infer_auth_type(extra_context, evidence),
+            profile=self._infer_profile(target_host, extra_context, evidence),
+            session_goal=f"validate {vuln_type} with target-specific exploit logic",
+            target_vertical=str(parity["target_vertical"]),
+            business_objects=list(parity["business_objects"]),
+            framework_signals=list(parity["framework_signals"]),
+            guarded_classes=list(parity["guarded_classes"]),
+            historical_win_pattern=list(parity["historical_win_pattern"]),
+        )
+
         history = [
-            {"role": "system", "content": BRAIN_SYSTEM},
+            {"role": "system", "content": self._compose_system_prompt()},
             {"role": "user", "content": f"""I have a candidate {vuln_type} finding at:
 {target_url}
 
@@ -1760,6 +2431,12 @@ Evidence / scanner output:
 {evidence[:2000]}
 
 {f'Additional context:{chr(10)}{extra_context[:1000]}' if extra_context else ''}
+
+Target vertical: {self.current_target_vertical}
+Business objects to prioritize: {', '.join(self.current_business_objects[:8]) or '(none)'}
+Framework signals: {', '.join(self.current_framework_signals[:6]) or '(none)'}
+Guarded classes: {', '.join(self.current_guarded_classes) or '(none)'}
+Historical win priorities: {', '.join(self.current_historical_win_pattern[:8]) or '(none)'}
 
 Generate the next best validation command to demonstrate real impact.
 Output the command in a ```bash ... ``` block, then a one-line explanation.
@@ -1775,8 +2452,22 @@ Rules:
 
         full_transcript = f"# Exploit: {vuln_type} @ {target_url}\n\n"
         confirmed_impact = ""
+        allowed_exploit_tools = {
+            "curl", "wget", "python3", "python", "openssl",
+            "dig", "nslookup", "whois", "host",
+            "nuclei", "httpx", "ffuf", "sqlmap",
+            "dalfox", "ghauri", "arjun", "kxss",
+            "interactsh-client", "subzy", "byp4xx",
+        }
 
         for iteration in range(6):
+            if self.check_rotation_clock():
+                full_transcript += "### Rotation\n20-minute rotation clock triggered. Abandon the current tactic and choose a materially different validation path.\n\n"
+                history.append({
+                    "role": "user",
+                    "content": "Rotation clock triggered. Stop repeating the same validation path and choose a materially different technique.",
+                })
+                self.reset_rotation_clock()
             label = f"EXPLOIT/{vuln_type} round {iteration + 1}"
             resp  = self._stream_history(history, label, max_tokens=600)
             full_transcript += f"## Round {iteration + 1}\n{resp}\n\n"
@@ -1797,20 +2488,63 @@ Rules:
                 full_transcript += f"### Command skipped\n```\n{reject_reason}\n```\n\n"
                 break
 
-            # Resolve tool name from command and ensure it is installed
-            tool_name = cmd.split()[0].split("/")[-1]
-            if tool_name not in ("curl", "python3", "python", "bash", "sh",
-                                 "echo", "cat", "grep", "jq", "openssl"):
-                self.ensure_tool(tool_name)
+            tool_name = cmd.split()[0].split("/")[-1] if cmd.split() else ""
+            if self.should_skip(tool_name or "unknown", cmd):
+                full_transcript += "### Command skipped\nDuplicate command already attempted in this exploit session.\n\n"
+                history.append({"role": "assistant", "content": resp})
+                history.append({
+                    "role": "user",
+                    "content": "That command was already attempted. Choose a materially different command or validation strategy.",
+                })
+                continue
 
             print(f"{CYAN}[Brain/Exploit] $ {cmd[:120]}{NC}")
-            rc, stdout, stderr = self.run_command(cmd, timeout=90)
+            rc, stdout, stderr = self._execute_allowlisted_command(
+                cmd,
+                allowed_exploit_tools,
+                timeout=90,
+            )
+            if rc == -1 and stderr.startswith("Tool `"):
+                full_transcript += (
+                    "### Command blocked\n"
+                    f"{stderr}\n"
+                    f"Allowed: {sorted(allowed_exploit_tools)}\n\n"
+                )
+                history.append({"role": "assistant", "content": resp})
+                break
+            if rc == -1 and (
+                "dangerous shell metacharacters" in stderr.lower()
+                or "blocked pattern" in stderr.lower()
+                or "parse command safely" in stderr.lower()
+            ):
+                full_transcript += f"### Command blocked\n{stderr}\n\n"
+                history.append({"role": "assistant", "content": resp})
+                break
+
             output_block = (
                 f"returncode: {rc}\n"
                 f"stdout:\n{stdout or '(empty)'}\n"
                 f"stderr:\n{stderr or '(empty)'}"
             )
             full_transcript += f"### Command output\n```\n{output_block[:2000]}\n```\n\n"
+            produced_signal = self._command_produced_signal(rc, stdout, stderr)
+            if produced_signal:
+                self.record_progress(True)
+                self.reset_rotation_clock()
+            elif self.record_progress(False):
+                full_transcript += (
+                    "### Rotation\nThree consecutive no-signal attempts detected. "
+                    "Choose a materially different validation path.\n\n"
+                )
+                history.append({"role": "assistant", "content": resp})
+                history.append({
+                    "role": "user",
+                    "content": (
+                        "Three consecutive no-signal attempts were observed. "
+                        "Rotate to a different exploit path, endpoint, or vulnerability class."
+                    ),
+                })
+                continue
 
             history.append({"role": "assistant", "content": resp})
             history.append({"role": "user", "content": f"""Command output:
@@ -1823,6 +2557,7 @@ Based on this:
 2. What is the confirmed impact in one sentence?
 3. If successful: output `CONFIRMED: <impact summary>` then `EXPLOIT_DONE`
 4. If not: output the NEXT command in a ```bash ... ``` block to dig deeper, or `EXPLOIT_DONE` if exhausted."""})
+            continue
 
         # Save transcript
         if findings_dir:
@@ -1858,6 +2593,25 @@ Based on this:
         print(f"\n{MAGENTA}{BOLD}[BRAIN] Auto-triage + exploit loop → {target}{NC}")
 
         all_findings = self._collect_candidate_findings(findings_dir)
+        recon_analysis = ""
+        if recon_dir:
+            ra_path = Path(recon_dir) / "brain" / "01_recon_analysis.md"
+            if ra_path.exists():
+                recon_analysis = ra_path.read_text(errors="ignore")[:1500]
+        if recon_analysis:
+            parity = self._derive_target_parity(target, recon_analysis)
+            self.set_target(
+                target=target,
+                tech_stack=self._infer_tech_stack(recon_analysis),
+                auth_type=self._infer_auth_type(recon_analysis),
+                profile=self._infer_profile(target, recon_analysis),
+                session_goal="turn validated scan findings into concrete exploit verification",
+                target_vertical=str(parity["target_vertical"]),
+                business_objects=list(parity["business_objects"]),
+                framework_signals=list(parity["framework_signals"]),
+                guarded_classes=list(parity["guarded_classes"]),
+                historical_win_pattern=list(parity["historical_win_pattern"]),
+            )
 
         if not all_findings:
             print(f"{YELLOW}[Brain] No findings to triage in {findings_dir}{NC}")
@@ -1883,6 +2637,7 @@ Based on this:
                     vuln_type=cat,
                     evidence=line,
                     findings_dir=findings_dir,
+                    extra_context=recon_analysis,
                 )
 
         # Save triage summary
@@ -1905,8 +2660,9 @@ Based on this:
     def post_recon_hook(self, recon_dir: str, findings_dir: str = "") -> str:
         """
         Called automatically after recon completes.
-        Runs analyze_recon(), then generates a targeted scan plan as shell commands,
-        writes them to recon_dir/brain/scan_plan.sh so the operator can run them.
+        Runs analyze_recon(), then generates custom target-specific test logic,
+        saves a dossier to recon_dir/brain/scan_plan.md, extracts Python scripts
+        into recon_dir/brain/custom_tests/, and writes a small launcher script.
         """
         if not self.enabled:
             return ""
@@ -1920,43 +2676,97 @@ Based on this:
 
         httpx_sample     = self._read_file_sample(str(httpx_file), 3000)
         priority_sample  = self._read_file_sample(str(priority_file), 2000)
+        tech_stack = self._infer_tech_stack(httpx_sample, analysis)
+        auth_type = self._infer_auth_type(analysis, httpx_sample)
+        profile = self._infer_profile(target, analysis, httpx_sample, priority_sample)
+        parity = self._derive_target_parity(target, analysis, httpx_sample, priority_sample)
+        self.set_target(
+            target=target,
+            tech_stack=tech_stack,
+            auth_type=auth_type,
+            profile=profile,
+            session_goal="generate custom target-specific validation logic from recon",
+            target_vertical=str(parity["target_vertical"]),
+            business_objects=list(parity["business_objects"]),
+            framework_signals=list(parity["framework_signals"]),
+            guarded_classes=list(parity["guarded_classes"]),
+            historical_win_pattern=list(parity["historical_win_pattern"]),
+        )
 
-        prompt = f"""Based on recon of {target}, generate a targeted scan plan.
+        prompt = f"""Based on recon of {target}, generate CUSTOM TEST LOGIC — not generic tool commands.
+
+## Tech Stack Detected
+{httpx_sample or "(none)"}
+
+## Priority Hosts
+{priority_sample or "(none)"}
 
 ## Recon Analysis
 {analysis[:3000]}
 
-## Live hosts (httpx)
-{httpx_sample or "(none)"}
+## Target vertical
+{parity["target_vertical"]}
 
-## Priority hosts
-{priority_sample or "(none)"}
+## Business objects to prioritize
+{", ".join(parity["business_objects"][:10]) or "(none)"}
+
+## Framework signals
+{", ".join(parity["framework_signals"]) or "(none)"}
+
+## Guarded classes
+{", ".join(parity["guarded_classes"]) or "(none)"}
+
+## Historical win priorities
+{", ".join(parity["historical_win_pattern"][:10]) or "(none)"}
 
 ---
 
-Output a bash script (#!/bin/bash) with 8–15 targeted commands.
-Rules:
-- Use real tool names: nuclei, dalfox, sqlmap, ffuf, gau, katana, curl
-- Each command must be targeted at a specific host or endpoint from the data above
-- Include flags/payloads appropriate for the tech stack detected
-- Comment each command with what it is testing
-- Wrap commands in reasonable timeouts (timeout 120 cmd)
-- Output ONLY the bash script, nothing else."""
+Write a markdown dossier with exactly 3 target sections at most.
+For each target section:
+1. Name one host or endpoint that appears verbatim in the data above
+2. Explain the specific hypothesis to test on that target
+3. Provide one Python 3 script in a ```python``` block
+4. Put a `FILE: <name>.py` line immediately before the code block
 
-        result = self._stream(prompt, f"Scan Plan → {target}", MAX_RESP)
+The Python script must:
+- Generate test cases specific to the observed framework or behavior
+- Use only hosts/endpoints/parameters that appear verbatim in the data above
+- Use only Python stdlib plus `requests`
+- Implement a visited-state check so repeated combinations are skipped
+- Print structured JSON findings to stdout
 
-        # Save as executable script
-        plan_path = recon_path / "brain" / "scan_plan.sh"
-        plan_path.parent.mkdir(parents=True, exist_ok=True)
-        # Strip markdown fences if LLM wrapped it
-        import re
-        code = re.sub(r"^```(?:bash|sh)?\s*\n?", "", result.strip(), flags=re.MULTILINE)
-        code = re.sub(r"\n?```\s*$", "", code.strip(), flags=re.MULTILINE)
-        if not code.startswith("#!"):
-            code = "#!/bin/bash\n" + code
-        plan_path.write_text(code)
+Do NOT output generic nuclei/dalfox/sqlmap command lists.
+Do NOT invent endpoints or parameters.
+If the recon data is weak, say so explicitly and make the scripts conservative.
+Output ONLY the markdown dossier."""
+
+        result = self._stream(prompt, f"Scan Plan → {target}", MAX_RESP, task="scan_plan")
+        brain_dir = recon_path / "brain"
+        brain_dir.mkdir(parents=True, exist_ok=True)
+        dossier_path = brain_dir / "scan_plan.md"
+        dossier_path.write_text(result)
+
+        script_dir = brain_dir / "custom_tests"
+        script_dir.mkdir(parents=True, exist_ok=True)
+        launcher_lines = ["#!/bin/bash", "set -euo pipefail", "", "# Generated launcher for custom target-specific tests"]
+        extracted = 0
+        for idx, match in enumerate(re.finditer(r"FILE:\s*([A-Za-z0-9_.-]+\.py)\s*```python\s*(.*?)```", result, re.DOTALL), start=1):
+            filename = match.group(1).strip()
+            code = match.group(2).strip()
+            if not filename or not code:
+                continue
+            out_path = script_dir / filename
+            out_path.write_text(code + "\n")
+            launcher_lines.append(f'python3 "{out_path.name}"')
+            extracted += 1
+
+        plan_path = brain_dir / "scan_plan.sh"
+        if extracted == 0:
+            launcher_lines.append('echo "No executable custom tests were extracted. Review scan_plan.md manually."')
+        plan_path.write_text("\n".join(launcher_lines) + "\n")
         plan_path.chmod(0o755)
-        print(f"{GREEN}[Brain] Scan plan saved only → {plan_path}  (not executed automatically){NC}")
+        print(f"{GREEN}[Brain] Custom test dossier → {dossier_path}{NC}")
+        print(f"{GREEN}[Brain] Launcher script → {plan_path}{NC}")
         return result
 
     def post_scan_hook(self, findings_dir: str, recon_dir: str = "") -> None:

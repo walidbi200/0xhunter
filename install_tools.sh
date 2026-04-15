@@ -124,6 +124,40 @@ for tool in "${ALL_TOOLS[@]}"; do
     fi
 done
 
+# ── Intelligence databases (local clones) ──────────────────────────────────
+echo ""
+echo "[*] Setting up intelligence databases..."
+
+# PayloadsAllTheThings — WAF bypass and evasion payloads
+PATT_DIR="$HOME/tools/PayloadsAllTheThings"
+if [ -d "$PATT_DIR/.git" ]; then
+    log_ok "PayloadsAllTheThings already at $PATT_DIR"
+else
+    echo "    Cloning PayloadsAllTheThings (--depth=1)..."
+    mkdir -p "$HOME/tools"
+    if git clone --depth=1 https://github.com/swisskyrepo/PayloadsAllTheThings "$PATT_DIR" 2>/dev/null; then
+        log_ok "PayloadsAllTheThings cloned → $PATT_DIR"
+    else
+        log_warn "PayloadsAllTheThings clone failed — run manually:"
+        echo "    git clone --depth=1 https://github.com/swisskyrepo/PayloadsAllTheThings ~/tools/PayloadsAllTheThings"
+    fi
+fi
+
+# HackerOne Reports — top disclosed reports by vuln class (used by learn_from_h1)
+H1_DIR="$(dirname "$(realpath "$0")")/data/hackerone-reports"
+if [ -d "$H1_DIR/.git" ]; then
+    log_ok "HackerOne reports already at $H1_DIR"
+else
+    echo "    Cloning HackerOne reports (--depth=1)..."
+    mkdir -p "$(dirname "$H1_DIR")"
+    if git clone --depth=1 https://github.com/reddelexc/hackerone-reports.git "$H1_DIR" 2>/dev/null; then
+        log_ok "HackerOne reports cloned → $H1_DIR"
+    else
+        log_warn "HackerOne reports clone failed — run manually:"
+        echo "    git clone --depth=1 https://github.com/reddelexc/hackerone-reports.git <repo>/data/hackerone-reports"
+    fi
+fi
+
 echo ""
 echo "============================================="
 echo "  Installed: $INSTALLED / ${#ALL_TOOLS[@]}"

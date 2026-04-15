@@ -25,8 +25,18 @@ QUICK_MODE="${2:-}"
 BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RECON_DIR="$BASE_DIR/recon/$TARGET"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-THREADS=20
-RATE_LIMIT=50  # requests per second
+THREADS=5
+RATE_LIMIT=5  # requests per second (Strict 1win VDP limit)
+
+# Load HackerOne researcher handle from .env (required by program rules)
+# Injects X-HackerOne-Research header into all tool requests
+H1_HANDLE=""
+ENV_FILE="$BASE_DIR/.env"
+if [ -f "$ENV_FILE" ]; then
+    H1_HANDLE=$(grep '^H1_RESEARCH_HANDLE=' "$ENV_FILE" | cut -d'=' -f2 | tr -d '[:space:]')
+fi
+H1_HANDLE="${H1_HANDLE:-zhufan}"
+H1_HEADER="X-HackerOne-Research: ${H1_HANDLE}"
 
 mkdir -p "$RECON_DIR"/{subdomains,live,ports,urls,js,dirs,params}
 
@@ -113,6 +123,7 @@ if command -v httpx &>/dev/null && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
         -follow-redirects \
         -threads "$THREADS" \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -o "$RECON_DIR/live/httpx_full.txt" 2>/dev/null || true
 
     # Extract just the URLs for other tools
@@ -211,7 +222,7 @@ if [ -s "$RECON_DIR/urls/js_files.txt" ]; then
     mkdir -p "$RECON_DIR/js"
 
     head -50 "$RECON_DIR/urls/js_files.txt" | while IFS= read -r js_url; do
-        curl -s --max-time 10 "$js_url" 2>/dev/null | \
+        curl -s --max-time 10 -H "${H1_HEADER}" "$js_url" 2>/dev/null | \
             sed -nE 's/.*["'"'"']([a-zA-Z0-9_/.-]*(\/[a-zA-Z0-9_/.-]+)+)["'"'"'].*/\1/p' \
             >> "$RECON_DIR/js/endpoints_raw.txt" 2>/dev/null || true
     done
@@ -222,7 +233,7 @@ if [ -s "$RECON_DIR/urls/js_files.txt" ]; then
 
         # Extract potential secrets from JS
         head -50 "$RECON_DIR/urls/js_files.txt" | while IFS= read -r js_url; do
-            curl -s --max-time 10 "$js_url" 2>/dev/null | \
+            curl -s --max-time 10 -H "${H1_HEADER}" "$js_url" 2>/dev/null | \
                 grep -oiE '(api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|client[_-]?secret|password|secret[_-]?key)["\s]*[:=]["\s]*[a-zA-Z0-9_\-]{8,}' \
                 >> "$RECON_DIR/js/potential_secrets.txt" 2>/dev/null || true
         done
@@ -264,9 +275,10 @@ if command -v ffuf &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
                 -w "$WORDLIST" \
                 -mc 200,301,302,403,405 \
                 -t "$THREADS" \
-                -rate "$RATE_LIMIT" \
+                -rate "5" \
                 -sf \
                 -timeout 10 \
+                -H "${H1_HEADER}" \
                 -o "$RECON_DIR/dirs/ffuf_${domain}.json" \
                 -of json 2>/dev/null || true
             ((FUZZ_COUNT++))
@@ -307,9 +319,9 @@ if [ -s "$RECON_DIR/live/urls.txt" ]; then
 
     while IFS= read -r base_url; do
         for path in "${CONFIG_PATHS[@]}"; do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "${base_url}${path}" 2>/dev/null || echo "000")
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -H "${H1_HEADER}" "${base_url}${path}" 2>/dev/null || echo "000")
             if [ "$STATUS" = "200" ]; then
-                CONTENT_TYPE=$(curl -sI --max-time 5 "${base_url}${path}" 2>/dev/null | grep -i content-type | head -1)
+                CONTENT_TYPE=$(curl -sI --max-time 5 -H "${H1_HEADER}" "${base_url}${path}" 2>/dev/null | grep -i content-type | head -1)
                 # Only flag if it returns JS/JSON/text (not HTML error pages)
                 if echo "$CONTENT_TYPE" | grep -qiE '(javascript|json|text/plain)'; then
                     echo "[EXPOSED] ${base_url}${path}" >> "$RECON_DIR/exposure/config_files.txt"

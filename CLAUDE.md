@@ -4,12 +4,14 @@ This repo is a Claude Code plugin for professional bug bounty hunting across Hac
 
 ## What's Here
 
-### Skills (8 domains — load with `/bug-bounty`, `/web2-recon`, etc.)
+### Skills (10 domains — load with `/bug-bounty`, `/web2-recon`, etc.)
 
 | Skill | Domain |
 |---|---|
 | `skills/bug-bounty/` | Master workflow — recon to report, all vuln classes, LLM testing, chains |
 | `skills/bb-methodology/` | **Hunting mindset + 5-phase non-linear workflow + tool routing + session discipline** |
+| `skills/task-master-ai/` | **Project-manager layer — dependency-aware hunt planning, rotation rules, structured handoffs** |
+| `skills/gpt-researcher/` | **Pre-hunt intelligence — policy, prior art, tech stack, recent changes, ranked hypotheses** |
 | `skills/web2-recon/` | Subdomain enum, live host discovery, URL crawling, nuclei |
 | `skills/web2-vuln-classes/` | 18 bug classes with bypass tables (SSRF, open redirect, file upload, Agentic AI) |
 | `skills/security-arsenal/` | Payloads, bypass tables, gf patterns, always-rejected list |
@@ -35,9 +37,11 @@ This repo is a Claude Code plugin for professional bug bounty hunting across Hac
 | `/remember` | `/remember` — log finding to hunt memory |
 | `/intel` | `/intel target.com` — fetch CVE + disclosure intel |
 
-### Agents (7 specialized agents)
+### Agents (9 specialized agents)
 
 - `recon-agent` — subdomain enum + live host discovery
+- `project-manager` — session goal, hypotheses, dependency-aware task sequencing
+- `researcher` — pre-hunt intelligence, policy, prior art, tech clues
 - `report-writer` — generates H1/Bugcrowd/Immunefi reports
 - `validator` — 4-gate checklist on a finding
 - `web3-auditor` — smart contract bug class analysis

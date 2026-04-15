@@ -1,0 +1,49 @@
+# Binaries
+*.dll
+*.so
+*.dylib
+*.exe
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+
+# Logs
+*.log
+logs/
+
+# Test/Temp
+tmp/
+test/
+*.test
+*.out
+dist/
+
+# IDE / OS
+.vscode/
+.idea/
+.agent
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+screenshots/
+.screenshots/
+*.txt
+*.py
+!overlord/tools/lib/*.py
+.env
+
+# Overlord
+overlord/binaries/*
+!overlord/binaries/.gitkeep
+overlord/output/*
+!overlord/output/.gitkeep
+overlord/auth.json
+binaryagent-main/
+
+# Data
+data/

@@ -2,6 +2,8 @@
 findings/
 recon/
 reports/
+targets/
+hunt-memory/
 config.json
 *.burp
 *.json.bak

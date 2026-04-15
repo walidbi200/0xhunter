@@ -221,9 +221,9 @@ def run_nuclei_cve_scan(domain, recon_dir=None):
             targets_file = live_file
 
     if targets_file:
-        cmd = f'cat "{targets_file}" | nuclei -tags cve -severity medium,high,critical -silent -rate-limit 30 2>/dev/null'
+        cmd = f'cat "{targets_file}" | nuclei -tags cve -severity medium,high,critical -silent -rate-limit 5 2>/dev/null'
     else:
-        cmd = f'echo "https://{domain}" | nuclei -tags cve -severity medium,high,critical -silent -rate-limit 30 2>/dev/null'
+        cmd = f'echo "https://{domain}" | nuclei -tags cve -severity medium,high,critical -silent -rate-limit 5 2>/dev/null'
 
     success, output = run_cmd(cmd, timeout=300)
 

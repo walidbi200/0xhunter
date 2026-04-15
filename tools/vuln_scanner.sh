@@ -32,9 +32,29 @@ fi
 # Determine target name from recon dir
 TARGET=$(basename "$RECON_DIR")
 BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-FINDINGS_DIR="$BASE_DIR/findings/$TARGET"
-THREADS=10
-RATE_LIMIT=20  # Conservative default to avoid WAF blocks (429/403)
+if [ "$TARGET" = "recon" ]; then
+    SESSION_DIR="$(dirname "$RECON_DIR")"
+    if [[ "$RECON_DIR" == *"/sessions/"*"/recon" ]]; then
+        TARGET="$(basename "$(dirname "$(dirname "$SESSION_DIR")")")"
+        FINDINGS_DIR="$SESSION_DIR/findings"
+    else
+        TARGET="$(basename "$SESSION_DIR")"
+        FINDINGS_DIR="$BASE_DIR/findings/$TARGET"
+    fi
+else
+    FINDINGS_DIR="$BASE_DIR/findings/$TARGET"
+fi
+THREADS=5
+RATE_LIMIT=5  # Strictly max 5 requests per second as per 1win VDP rules
+
+# Load HackerOne researcher handle from .env (required by program rules)
+H1_HANDLE=""
+ENV_FILE="$BASE_DIR/.env"
+if [ -f "$ENV_FILE" ]; then
+    H1_HANDLE=$(grep '^H1_RESEARCH_HANDLE=' "$ENV_FILE" | cut -d'=' -f2 | tr -d '[:space:]')
+fi
+H1_HANDLE="${H1_HANDLE:-zhufan}"
+H1_HEADER="X-HackerOne-Research: ${H1_HANDLE}"
 
 mkdir -p "$FINDINGS_DIR"/{xss,takeover,misconfig,exposure,ssrf,cves,redirects,manual_review}
 
@@ -89,6 +109,7 @@ if command -v dalfox &>/dev/null && [ -s "$PARAM_URLS" ]; then
         --worker 5 \
         --delay 100 \
         --timeout 10 \
+        --header "${H1_HEADER}" \
         --output "$FINDINGS_DIR/xss/dalfox_results.txt" 2>/dev/null || true
 
     DALFOX_COUNT=$(count_findings "$FINDINGS_DIR/xss/dalfox_results.txt")
@@ -98,12 +119,13 @@ fi
 # Nuclei XSS templates
 if command -v nuclei &>/dev/null; then
     log_step "Running nuclei XSS templates..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags xss \
         -severity low,medium,high,critical \
         -silent \
         -rate-limit "$RATE_LIMIT" \
         -concurrency "$THREADS" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/xss/nuclei_xss.txt" 2>/dev/null || true
 
     NUCLEI_XSS=$(count_findings "$FINDINGS_DIR/xss/nuclei_xss.txt")
@@ -134,10 +156,11 @@ fi
 # Nuclei takeover templates
 if command -v nuclei &>/dev/null && [ -s "$LIVE_URLS" ]; then
     log_step "Running nuclei takeover templates..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags takeover \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/takeover/nuclei_takeover.txt" 2>/dev/null || true
 
     NUCLEI_TK=$(count_findings "$FINDINGS_DIR/takeover/nuclei_takeover.txt")
@@ -153,32 +176,35 @@ log_info "Check 3: Misconfigurations"
 if command -v nuclei &>/dev/null && [ -s "$LIVE_URLS" ]; then
     # CORS misconfigurations
     log_step "Checking CORS misconfigurations..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags cors \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/misconfig/cors.txt" 2>/dev/null || true
     CORS_COUNT=$(count_findings "$FINDINGS_DIR/misconfig/cors.txt")
     [ "$CORS_COUNT" -gt 0 ] && log_vuln "CORS misconfigs: $CORS_COUNT" || log_done "CORS: clean"
 
     # Security headers
     log_step "Checking security headers..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags headers,missing-headers \
         -severity medium,high,critical \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/misconfig/headers.txt" 2>/dev/null || true
     HDR_COUNT=$(count_findings "$FINDINGS_DIR/misconfig/headers.txt")
     [ "$HDR_COUNT" -gt 0 ] && log_vuln "Header issues: $HDR_COUNT" || log_done "Headers: clean"
 
     # General misconfigurations
     log_step "Running misconfiguration templates..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags misconfig \
         -severity medium,high,critical \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/misconfig/general.txt" 2>/dev/null || true
     MISC_COUNT=$(count_findings "$FINDINGS_DIR/misconfig/general.txt")
     [ "$MISC_COUNT" -gt 0 ] && log_vuln "Misconfigs: $MISC_COUNT" || log_done "General misconfig: clean"
@@ -193,33 +219,36 @@ log_info "Check 4: Sensitive Data Exposure"
 if command -v nuclei &>/dev/null && [ -s "$LIVE_URLS" ]; then
     # Exposed files (.git, .env, backups, etc.)
     log_step "Checking for exposed files (.git, .env, backups)..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags exposure,file \
         -severity low,medium,high,critical \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/exposure/exposed_files.txt" 2>/dev/null || true
     EXP_COUNT=$(count_findings "$FINDINGS_DIR/exposure/exposed_files.txt")
     [ "$EXP_COUNT" -gt 0 ] && log_vuln "Exposed files: $EXP_COUNT" || log_done "Exposed files: clean"
 
     # Exposed panels (admin, debug, etc.)
     log_step "Checking for exposed panels..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags panel,login \
         -severity medium,high,critical \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/exposure/panels.txt" 2>/dev/null || true
     PANEL_COUNT=$(count_findings "$FINDINGS_DIR/exposure/panels.txt")
     [ "$PANEL_COUNT" -gt 0 ] && log_vuln "Exposed panels: $PANEL_COUNT" || log_done "Panels: clean"
 
     # Technology detection & default credentials
     log_step "Checking for default credentials..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags default-login \
         -severity high,critical \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/exposure/default_creds.txt" 2>/dev/null || true
     CRED_COUNT=$(count_findings "$FINDINGS_DIR/exposure/default_creds.txt")
     [ "$CRED_COUNT" -gt 0 ] && log_vuln "Default creds: $CRED_COUNT" || log_done "Default creds: clean"
@@ -229,7 +258,7 @@ fi
 if [ -s "$RECON_DIR/urls/sensitive_paths.txt" ]; then
     log_step "Verifying sensitive paths from recon..."
     while IFS= read -r url; do
-        STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "$url" 2>/dev/null || echo "000")
+        STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -H "${H1_HEADER}" "$url" 2>/dev/null || echo "000")
         if [ "$STATUS" = "200" ]; then
             echo "$STATUS $url" >> "$FINDINGS_DIR/exposure/verified_sensitive.txt"
         fi
@@ -247,11 +276,12 @@ log_info "Check 5: SSRF Detection"
 
 if command -v nuclei &>/dev/null && [ -s "$LIVE_URLS" ]; then
     log_step "Running nuclei SSRF templates..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags ssrf \
         -severity medium,high,critical \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/ssrf/nuclei_ssrf.txt" 2>/dev/null || true
     SSRF_COUNT=$(count_findings "$FINDINGS_DIR/ssrf/nuclei_ssrf.txt")
     [ "$SSRF_COUNT" -gt 0 ] && log_vuln "SSRF issues: $SSRF_COUNT" || log_done "SSRF: clean"
@@ -273,12 +303,13 @@ log_info "Check 6: Known CVEs"
 
 if command -v nuclei &>/dev/null && [ -s "$LIVE_URLS" ]; then
     log_step "Running nuclei CVE templates..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags cve \
         -severity medium,high,critical \
         -silent \
         -rate-limit "$RATE_LIMIT" \
         -concurrency "$THREADS" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/cves/nuclei_cves.txt" 2>/dev/null || true
     CVE_COUNT=$(count_findings "$FINDINGS_DIR/cves/nuclei_cves.txt")
     [ "$CVE_COUNT" -gt 0 ] && log_vuln "CVEs found: $CVE_COUNT" || log_done "CVEs: clean"
@@ -292,11 +323,12 @@ log_info "Check 7: Open Redirects"
 
 if command -v nuclei &>/dev/null && [ -s "$LIVE_URLS" ]; then
     log_step "Running nuclei redirect templates..."
-    cat "$LIVE_URLS" | nuclei \
+    cat "$LIVE_URLS" | nuclei -rate-limit 5 \
         -tags redirect \
         -severity low,medium,high \
         -silent \
         -rate-limit "$RATE_LIMIT" \
+        -H "${H1_HEADER}" \
         -output "$FINDINGS_DIR/redirects/nuclei_redirects.txt" 2>/dev/null || true
     REDIR_COUNT=$(count_findings "$FINDINGS_DIR/redirects/nuclei_redirects.txt")
     [ "$REDIR_COUNT" -gt 0 ] && log_vuln "Open redirects: $REDIR_COUNT" || log_done "Redirects: clean"
@@ -341,8 +373,8 @@ fi
 if [ -s "$RECON_DIR/urls/api_endpoints.txt" ]; then
     log_step "Testing API endpoints for unauthenticated access..."
     while IFS= read -r api_url; do
-        STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "$api_url" 2>/dev/null || echo "000")
-        BODY_SIZE=$(curl -s --max-time 5 "$api_url" 2>/dev/null | wc -c | tr -d ' ')
+        STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -H "${H1_HEADER}" "$api_url" 2>/dev/null || echo "000")
+        BODY_SIZE=$(curl -s --max-time 5 -H "${H1_HEADER}" "$api_url" 2>/dev/null | wc -c | tr -d ' ')
         # Flag endpoints returning 200 with substantial body (not just error pages)
         if [ "$STATUS" = "200" ] && [ "$BODY_SIZE" -gt 500 ]; then
             echo "$STATUS $BODY_SIZE $api_url" >> "$FINDINGS_DIR/auth_bypass/unauth_api_access.txt"
@@ -364,7 +396,7 @@ if [ -s "$LIVE_URLS" ]; then
     log_step "Testing HTTP method tampering on sample endpoints..."
     while IFS= read -r url; do
         for METHOD in PUT DELETE PATCH; do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X "$METHOD" --max-time 5 "$url" 2>/dev/null || echo "000")
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X "$METHOD" --max-time 5 -H "${H1_HEADER}" "$url" 2>/dev/null || echo "000")
             if [ "$STATUS" = "200" ] || [ "$STATUS" = "201" ] || [ "$STATUS" = "204" ]; then
                 echo "$METHOD $STATUS $url" >> "$FINDINGS_DIR/auth_bypass/method_tampering.txt"
             fi

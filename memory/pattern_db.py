@@ -122,3 +122,14 @@ class PatternDB:
         )
 
         return patterns
+
+
+# --- Findings storage (appended — do not modify code above) ---
+from pathlib import Path as _Path
+from memory.findings_db import FindingsDB, ScanGraphDB, CrossHuntMemory
+
+_MEM = _Path(__file__).resolve().parent
+findings_db = FindingsDB(str(_MEM / "findings.db"))
+scan_graph  = ScanGraphDB(str(_MEM / "scan_graph.db"))
+cross_hunt  = CrossHuntMemory(str(_MEM / "cross_hunt.db"))
+

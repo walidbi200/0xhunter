@@ -1,5 +1,27 @@
 # Changelog
 
+## v3.2.0 — Planning + Research Layers (Apr 2026)
+
+### Added — New Skill Domains
+- `skills/task-master-ai/SKILL.md`: **Project-manager layer for hunts**
+  - session goal definition
+  - target-profile-aware task sequencing
+  - dependency-aware backlog generation
+  - rotation triggers, kill criteria, and structured handoffs
+- `skills/gpt-researcher/SKILL.md`: **Pre-hunt intelligence layer**
+  - program rules and scope extraction
+  - product surface and flow mapping
+  - disclosed-report / prior-art synthesis
+  - tech and change signals turned into ranked hypotheses
+
+### Added — New Specialized Agents
+- `agents/project-manager.md`: planning / coordination agent for multi-stage hunts
+- `agents/researcher.md`: target intelligence agent for policy, prior art, and hypothesis generation
+
+### Changed
+- `CLAUDE.md`: Skills count 8 → 10, agents count 7 → 9
+- `README.md`: Updated tests badge 129 → 135, skills count 8 → 10, agents count 7 → 9
+
 ## v3.1.0 — Hunting Methodology Skill (Mar 2026)
 
 ### Added — New Skill Domain

@@ -1,0 +1,83 @@
+I’d bucket your list into three groups against 0xHunter’s current shape in [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py), [orchestration.py](/home/huan/claude-bug-bounty/orchestration.py), [skills.py](/home/huan/claude-bug-bounty/skills.py), [tools/recon_adapter.py](/home/huan/claude-bug-bounty/tools/recon_adapter.py), [tools/tmux_session.py](/home/huan/claude-bug-bounty/tools/tmux_session.py), [memory/findings_db.py](/home/huan/claude-bug-bounty/memory/findings_db.py), [tools/sneaky_bits.py](/home/huan/claude-bug-bounty/tools/sneaky_bits.py), and [tools/hai_payload_builder.py](/home/huan/claude-bug-bounty/tools/hai_payload_builder.py):
+
+- Strongest fit: LLM-agent hardening and evaluation frameworks
+- Partial fit: autonomous security-agent frameworks
+- Weak fit: payload lists and “awesome” collections
+
+**Repo-by-Repo Call**
+
+| Repo | Fit vs 0xHunter | Where it touches 0xHunter | Why it fits or conflicts |
+|---|---|---|---|
+| [NVIDIA/garak](https://github.com/NVIDIA/garak) | `High` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py) | Garak is an LLM vulnerability scanner and eval kit, so it maps to testing 0xHunter as an LLM agent, not to its recon pipeline. 0xHunter currently has no dedicated agent-eval harness. |
+| [Mr-Infect/AI-penetration-testing](https://github.com/Mr-Infect/AI-penetration-testing) | `Low-Medium` | [tools/hai_payload_builder.py](/home/huan/claude-bug-bounty/tools/hai_payload_builder.py), [tools/sneaky_bits.py](/home/huan/claude-bug-bounty/tools/sneaky_bits.py) | This is mostly a broad toolkit/resource hub. Useful as coverage inventory, not as a clean architecture pattern. |
+| [greshake/llm-security](https://github.com/greshake/llm-security) | `High` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py) | Indirect prompt injection matters because 0xHunter feeds untrusted tool output and external text back into the model. There is no dedicated injection-sanitization layer today. |
+| [trufflesecurity/llm-hacking-alignment-tests](https://github.com/trufflesecurity/llm-hacking-alignment-tests) | `Medium` | [agent.py](/home/huan/claude-bug-bounty/agent.py) | Good as an eval corpus for “can the agent be manipulated into unsafe actions,” but it is more benchmark than runtime architecture. |
+| [utkusen/promptmap](https://github.com/utkusen/promptmap) | `High` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [tools/sneaky_bits.py](/home/huan/claude-bug-bounty/tools/sneaky_bits.py) | Promptmap is directly relevant if you want to test the agent itself as an LLM application. 0xHunter has payload helpers, but not a repeatable prompt-injection scanner loop. |
+| [protectai/rebuff](https://github.com/protectai/rebuff) | `High` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py) | Rebuff’s value is runtime prompt-injection detection. That is a real gap in 0xHunter because `sneaky_bits` exists as a generator, but no detector/guard sits before model calls. |
+| [confident-ai/deepteam](https://github.com/confident-ai/deepteam) | `High` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py), [tests](/home/huan/claude-bug-bounty/tests) | DeepTeam is a framework for red teaming LLM systems, so it fits as continuous evaluation. 0xHunter has tests, but not adversarial agent-eval coverage. |
+| [yueliu1999/Awesome-Jailbreak-on-LLMs](https://github.com/yueliu1999/Awesome-Jailbreak-on-LLMs) | `Low` | [tools/sneaky_bits.py](/home/huan/claude-bug-bounty/tools/sneaky_bits.py) | Good reference corpus, poor architectural fit. It helps enumerate attacks, not structure the agent. |
+| [ipa-lab/hackingBuddyGPT](https://github.com/ipa-lab/hackingBuddyGPT) | `Medium` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py) | This is closer to lightweight operator assistance than deep architecture. 0xHunter already goes beyond it in memory, reporting, and tool wiring. |
+| [vxcontrol/pentagi](https://github.com/vxcontrol/pentagi) | `Medium` | [orchestration.py](/home/huan/claude-bug-bounty/orchestration.py), [memory/findings_db.py](/home/huan/claude-bug-bounty/memory/findings_db.py) | PentAGI’s knowledge-graph and autonomous-agent ideas overlap with pieces 0xHunter already has. Conflict: much heavier, more platform-oriented than 0xHunter’s local Python stack. |
+| [usestrix/strix](https://github.com/usestrix/strix) | `Medium` | [orchestration.py](/home/huan/claude-bug-bounty/orchestration.py), [agent.py](/home/huan/claude-bug-bounty/agent.py) | Relevant mainly as an autonomous validation-agent reference. Less useful now because 0xHunter already has a monolithic runtime plus an unused orchestration layer. |
+| [GH05TCREW/pentestagent](https://github.com/GH05TCREW/pentestagent) | `Medium` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [tools/tmux_session.py](/home/huan/claude-bug-bounty/tools/tmux_session.py) | The black-box agent framing overlaps with 0xHunter’s purpose, but the main delta is orchestration and evaluation discipline, not tool capability. |
+| [ahmetdrak/drakben](https://github.com/ahmetdrak/drakben) | `Low-Medium` | [agent.py](/home/huan/claude-bug-bounty/agent.py) | Another autonomous pentest framework reference. Likely more useful for general agent patterns than for anything 0xHunter is clearly missing today. |
+| [aliasrobotics/cai](https://github.com/aliasrobotics/cai) | `High` | [orchestration.py](/home/huan/claude-bug-bounty/orchestration.py), [agent.py](/home/huan/claude-bug-bounty/agent.py), [skills.py](/home/huan/claude-bug-bounty/skills.py) | CAI’s strongest relevance is architectural: agents, tools, handoffs, tracing, guardrails, HITL, multi-model routing. 0xHunter has fragments of this, but they are not unified in the live runtime. |
+| `pentestGPT` | `Medium` | [brain.py](/home/huan/claude-bug-bounty/brain.py), [agent.py](/home/huan/claude-bug-bounty/agent.py) | Conceptually relevant for planner-style reasoning, but you didn’t give an exact repo URL, so I’d treat this as an idea-level comparison only. |
+| [mnns/LLMFuzzer](https://github.com/mnns/LLMFuzzer) | `High` | [tests](/home/huan/claude-bug-bounty/tests), [agent.py](/home/huan/claude-bug-bounty/agent.py) | Strong fit as an adversarial fuzzing harness for the agent’s model-facing surfaces. 0xHunter lacks mutation-driven prompt fuzzing. |
+| [microsoft/AI-Red-Teaming-Playground-Labs](https://github.com/microsoft/AI-Red-Teaming-Playground-Labs) | `Medium-High` | [tests](/home/huan/claude-bug-bounty/tests), [tools/sneaky_bits.py](/home/huan/claude-bug-bounty/tools/sneaky_bits.py) | More lab/training content than reusable runtime code, but strong for scenario design and challenge coverage. |
+| [Azure/PyRIT](https://github.com/Azure/PyRIT) | `High` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py), [tests](/home/huan/claude-bug-bounty/tests) | PyRIT is one of the cleanest fits for systematic AI-risk identification. For 0xHunter, that means agent red-teaming and scoring, not hunting logic. |
+| `HexStrike AI` | `Unknown` | N/A | No canonical GitHub repo was included, so I can’t compare it reliably. |
+| [corca-ai/awesome-llm-security](https://github.com/corca-ai/awesome-llm-security) | `Low` | N/A | Useful map of the ecosystem, not an architecture input. |
+| [swisskyrepo/PayloadsAllTheThings](https://github.com/swisskyrepo/PayloadsAllTheThings) | `Low` | [tools/hai_payload_builder.py](/home/huan/claude-bug-bounty/tools/hai_payload_builder.py) | Good payload corpus, weak structural value. 0xHunter already has its own payload-oriented helper. |
+| [EvanThomasLuke/Awesome-AI-Hacking-Agents](https://github.com/EvanThomasLuke/Awesome-AI-Hacking-Agents) | `Low` | N/A | Discovery list, not a reusable architecture. |
+| [infosecn1nja/Red-Teaming-Toolkit](https://github.com/infosecn1nja/Red-Teaming-Toolkit) | `Low` | [tools/](/home/huan/claude-bug-bounty/tools) | Broad operator resource, but not cleanly comparable to an LLM agent framework. |
+
+**What Actually Matters Most For 0xHunter**
+
+- The biggest genuinely useful external pattern family is not “more hacking agents.” It is LLM-agent hardening and evaluation: [garak](https://github.com/NVIDIA/garak), [promptmap](https://github.com/utkusen/promptmap), [rebuff](https://github.com/protectai/rebuff), [DeepTeam](https://github.com/confident-ai/deepteam), [LLMFuzzer](https://github.com/mnns/LLMFuzzer), and [PyRIT](https://github.com/Azure/PyRIT).
+- The reason is simple: 0xHunter already has substantial hunting machinery, plus fresh-context orchestration in [orchestration.py](/home/huan/claude-bug-bounty/orchestration.py), skill indexing in [skills.py](/home/huan/claude-bug-bounty/skills.py), tmux execution in [tools/tmux_session.py](/home/huan/claude-bug-bounty/tools/tmux_session.py), and graph-backed memory in [memory/findings_db.py](/home/huan/claude-bug-bounty/memory/findings_db.py). What it does not have is a mature harness for testing whether the agent itself can be manipulated, derailed, or induced into unsafe reasoning by untrusted content.
+- The second-most useful family is agent-framework design, especially [CAI](https://github.com/aliasrobotics/cai). That’s because 0xHunter already contains the beginnings of those ideas, but they are split across files and not fully active in the main runtime.
+- Most “awesome” repos and payload collections are reference material, not architecture. They help coverage and research, but they do not materially change the comparison against 0xHunter’s current file layout.
+
+**Net Take**
+
+If your goal is “what from this list is worth studying against 0xHunter right now,” I’d prioritize:
+
+1. [CAI](https://github.com/aliasrobotics/cai) for architecture discipline
+2. [PyRIT](https://github.com/Azure/PyRIT), [DeepTeam](https://github.com/confident-ai/deepteam), [garak](https://github.com/NVIDIA/garak), [promptmap](https://github.com/utkusen/promptmap), [rebuff](https://github.com/protectai/rebuff), [LLMFuzzer](https://github.com/mnns/LLMFuzzer) for agent hardening/evaluation
+3. Everything else as idea banks or corpora, not primary design references
+
+If you want, I can do a second pass that turns only the top 8 into a strict matrix against 0xHunter’s files: `already has / partial / missing / not relevant`:
+
+Here’s the strict top-8 matrix against 0xHunter’s current files.
+
+| Repo | 0xHunter Status | Main File(s) | Why |
+|---|---|---|---|
+| [aliasrobotics/cai](https://github.com/aliasrobotics/cai) | `partial` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [orchestration.py](/home/huan/claude-bug-bounty/orchestration.py), [skills.py](/home/huan/claude-bug-bounty/skills.py) | 0xHunter already has separate orchestration, skill indexing, tracing, and model-routing pieces, but they are not unified in the live runtime. `orchestration.py` and `skills.py` exist, while [agent.py](/home/huan/claude-bug-bounty/agent.py) still runs the main monolithic loop. |
+| [Azure/PyRIT](https://github.com/Azure/PyRIT) | `missing` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py), [tests](/home/huan/claude-bug-bounty/tests) | 0xHunter has normal tests and some safety checks, but no dedicated adversarial AI-risk evaluation harness for the agent itself. There’s no systematic red-team scoring loop around model behavior. |
+| [confident-ai/deepteam](https://github.com/confident-ai/deepteam) | `missing` | [tests](/home/huan/claude-bug-bounty/tests), [agent.py](/home/huan/claude-bug-bounty/agent.py) | Same general gap as PyRIT: 0xHunter can hunt, but it is not deeply red-teamed as an LLM system. The current tests validate workflow behavior, not adversarial model robustness. |
+| [NVIDIA/garak](https://github.com/NVIDIA/garak) | `missing` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py) | Garak-style probing would apply to prompt handling, unsafe completions, leakage, and manipulation resistance. 0xHunter has no dedicated probe suite for those failure modes. |
+| [utkusen/promptmap](https://github.com/utkusen/promptmap) | `partial` | [tools/sneaky_bits.py](/home/huan/claude-bug-bounty/tools/sneaky_bits.py), [agent.py](/home/huan/claude-bug-bounty/agent.py) | 0xHunter already contains prompt-injection payload generation in `sneaky_bits.py`, so it has attack material. What it lacks is a repeatable scanner/evaluator wrapped around the agent or its prompts. |
+| [protectai/rebuff](https://github.com/protectai/rebuff) | `missing` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py) | This is the clearest runtime gap: 0xHunter has payload generators and untrusted tool-output ingestion, but no dedicated prompt-injection detection or guard layer before model calls. |
+| [mnns/LLMFuzzer](https://github.com/mnns/LLMFuzzer) | `missing` | [tests](/home/huan/claude-bug-bounty/tests), [agent.py](/home/huan/claude-bug-bounty/agent.py) | There is no mutation/fuzzing harness for agent inputs, tool outputs, or prompt templates. Current tests are deterministic workflow tests rather than adversarial fuzz tests. |
+| [greshake/llm-security](https://github.com/greshake/llm-security) | `partial` | [agent.py](/home/huan/claude-bug-bounty/agent.py), [brain.py](/home/huan/claude-bug-bounty/brain.py), [tools/sneaky_bits.py](/home/huan/claude-bug-bounty/tools/sneaky_bits.py) | The indirect prompt-injection threat model fits 0xHunter well because it feeds external content back into the model. `sneaky_bits.py` shows awareness of the problem, but there’s still no mitigation layer or evaluation harness around it. |
+
+**Short read on the matrix**
+
+0xHunter is strongest on operational plumbing:
+- [tools/tmux_session.py](/home/huan/claude-bug-bounty/tools/tmux_session.py)
+- [tools/recon_adapter.py](/home/huan/claude-bug-bounty/tools/recon_adapter.py)
+- [memory/findings_db.py](/home/huan/claude-bug-bounty/memory/findings_db.py)
+- [agent.py](/home/huan/claude-bug-bounty/agent.py)
+
+It is weaker on AI-agent assurance:
+- adversarial evaluation
+- prompt-injection detection
+- fuzzing
+- red-team scoring of model behavior
+
+So against these top 8, the pattern is mostly:
+- `CAI`: partial architectural overlap
+- `promptmap` and `greshake/llm-security`: partial attack-surface awareness
+- everything else: largely missing as a formal eval/hardening layer
+

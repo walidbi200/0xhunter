@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{block "title" .}}XPFarm{{end}}</title>
+    <link rel="icon" href="/favicon.ico">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        /* Immediate Sidebar State */
+        html.sidebar-collapsed .sidebar {
+            width: 80px;
+            padding: 20px 10px;
+        }
+
+        html.sidebar-collapsed .sidebar .full-text,
+        html.sidebar-collapsed .sidebar .sub-menu,
+        html.sidebar-collapsed .sidebar summary::after,
+        html.sidebar-collapsed .sidebar .logo svg {
+            display: none !important;
+        }
+
+        html.sidebar-collapsed .sidebar .short-text {
+            display: block;
+            text-align: center;
+            font-size: 1.2rem;
+            font-weight: 700;
+        }
+
+        html.sidebar-collapsed .sidebar .logo {
+            justify-content: center;
+            padding: 0;
+            margin-bottom: 20px;
+        }
+
+        html.sidebar-collapsed .sidebar .logo::after {
+            content: 'xp';
+            font-weight: 900;
+            font-size: 1.5rem;
+            color: var(--color-primary);
+            display: block;
+            filter: drop-shadow(0 0 5px rgba(139, 92, 246, 0.3));
+        }
+
+        html.sidebar-collapsed .sidebar .nav-link,
+        html.sidebar-collapsed .sidebar summary {
+            justify-content: center;
+            padding: 15px 0;
+            text-align: center;
+        }
+
+        html.sidebar-collapsed .sidebar .toggle-btn {
+            right: 25px;
+            transform: rotate(180deg);
+        }
+
+        :root {
+            --bg-body: #050505;
+            --bg-sidebar: #0a0a0a;
+            --bg-card: #0f1115;
+            --bg-hover: #161b22;
+            --color-text: #e2e8f0;
+            --color-muted: #94a3b8;
+            --color-primary: #8b5cf6;
+            --color-secondary: #10b981;
+            --border-color: #1e1e1e;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: var(--bg-body);
+            color: var(--color-text);
+            margin: 0;
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        /* Animations */
+
+
+        @keyframes glitch {
+            0% {
+                transform: translate(0);
+            }
+
+            20% {
+                transform: translate(-2px, 2px);
+            }
+
+            40% {
+                transform: translate(-2px, -2px);
+            }
+
+            60% {
+                transform: translate(2px, 2px);
+            }
+
+            80% {
+                transform: translate(2px, -2px);
+            }
+
+            100% {
+                transform: translate(0);
+            }
+        }
+
+        @keyframes scanline {
+            0% {
+                transform: translateY(-100%);
+            }
+
+            100% {
+                transform: translateY(100vh);
+            }
+        }
+
+        /* Sidebar & Collapse */
+        .sidebar {
+            width: 300px;
+            background-color: var(--bg-sidebar);
+            border-right: 1px solid var(--border-color);
+            display: flex;
+            flex-direction: column;
+            padding: 20px;
+            flex-shrink: 0;
+            overflow: hidden;
+            /* Hide sidebar scroll, move to nav-links */
+            position: relative;
+            z-index: 10;
+            transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        /* Disable transition on load to prevent jump */
+        .sidebar.no-transition {
+            transition: none !important;
+        }
+
+        .short-text {
+            display: none;
+        }
+
+        /* Toggle Button */
+        .toggle-btn {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            color: var(--color-muted);
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            z-index: 20;
+            transition: all 0.2s;
+        }
+
+        .toggle-btn:hover {
+            color: var(--color-text);
+            background: var(--bg-hover);
+        }
+
+        .toggle-btn:hover {
+            color: var(--color-text);
+            background: var(--bg-hover);
+        }
+
+        /* Scanline - Sidebar Only */
+        .scanline-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            overflow: hidden;
+            z-index: 0;
+        }
+
+        .scanline-overlay {
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(to bottom, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0) 50%, rgba(0, 0, 0, 0.1) 50%, rgba(0, 0, 0, 0.1));
+            background-size: 100% 4px;
+            opacity: 0.15;
+            position: absolute;
+        }
+
+        .scanline-line {
+            width: 100%;
+            height: 2px;
+            background: rgba(139, 92, 246, 0.5);
+            opacity: 0.10;
+            animation: scanline 15s linear infinite;
+            position: absolute;
+            filter: blur(1px);
+            box-shadow: 0 0 5px rgba(139, 92, 246, 0.1);
+        }
+
+        /* --- Original Styles --- */
+        .logo {
+            margin-bottom: 30px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 10px;
+            position: relative;
+        }
+
+        .logo svg {
+            width: 140px;
+            height: auto;
+            filter: drop-shadow(0 0 5px rgba(139, 92, 246, 0.3));
+            transition: filter 0.3s;
+        }
+
+        .logo:hover svg {
+            animation: glitch 0.3s cubic-bezier(0.25, 0.46, 0.45, 0.94) both infinite;
+            filter: drop-shadow(0 0 8px rgba(139, 92, 246, 0.6));
+        }
+
+        .nav-link {
+            display: block;
+            padding: 10px 15px;
+            border-radius: 6px;
+            color: var(--color-muted);
+            text-decoration: none;
+            transition: all 0.2s;
+            font-weight: 500;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .nav-link::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 3px;
+            height: 100%;
+            background-color: var(--color-primary);
+            transform: scaleY(0);
+            transition: transform 0.2s;
+        }
+
+        .nav-link:hover::before {
+            transform: scaleY(1);
+        }
+
+        .nav-link:hover,
+        .nav-link.active {
+            background-color: var(--bg-hover);
+            color: var(--color-text);
+        }
+
+        .nav-link.active {
+            color: var(--color-primary);
+            border-left: 3px solid var(--color-primary);
+        }
+
+        .nav-links {
+            list-style: none;
+            padding: 0;
+            margin: 0;
+            flex-grow: 1;
+            overflow-y: auto;
+            /* Allow nav links to scroll */
+            padding-bottom: 60px;
+            /* Space for toggle button */
+            scrollbar-width: none;
+            /* Firefox */
+            -ms-overflow-style: none;
+            /* IE and Edge */
+        }
+
+        .nav-links::-webkit-scrollbar {
+            display: none;
+        }
+
+        /* Dropdown Styles */
+        details {
+            margin-bottom: 5px;
+        }
+
+        summary {
+            padding: 10px 15px;
+            border-radius: 6px;
+            color: var(--color-muted);
+            font-weight: 500;
+            cursor: pointer;
+            list-style: none;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        summary:hover,
+        summary.active {
+            background-color: var(--bg-hover);
+            color: var(--color-text);
+        }
+
+        summary::-webkit-details-marker {
+            display: none;
+        }
+
+        summary::after {
+            content: '+';
+            font-size: 1.2em;
+            font-weight: 300;
+        }
+
+        details[open] summary::after {
+            content: '-';
+        }
+
+        .sub-menu {
+            padding-left: 20px;
+            margin-top: 5px;
+        }
+
+        .sub-link {
+            display: block;
+            padding: 8px 15px;
+            border-radius: 6px;
+            color: var(--color-muted);
+            text-decoration: none;
+            font-size: 0.9rem;
+            margin-bottom: 2px;
+        }
+
+        .sub-link:hover {
+            color: var(--color-text);
+            background-color: rgba(255, 255, 255, 0.03);
+        }
+
+        .sub-link.active {
+            color: var(--color-secondary);
+            font-weight: bold;
+        }
+
+        .nested-details {
+            margin-left: 10px;
+            border-left: 1px solid var(--border-color);
+        }
+
+        .nested-summary {
+            padding: 8px 15px;
+            font-size: 0.9rem;
+        }
+
+        .main-content {
+            flex-grow: 1;
+            overflow-y: auto;
+            padding: 30px;
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* [Additional styles for cards, tables, buttons, inputs etc. would be here, 
+           assuming they are inherited or we rely on the ones I saw in view_file earlier. 
+           Wait, if I overwrite the whole file I need to Include ALL existing styles.
+           I saw lines 180-340 containing styles for inputs, cards, etc. in Step 452.
+           I MUST include them.]
+        */
+        h1 {
+            font-size: 1.8rem;
+            margin: 0 0 20px 0;
+            font-weight: 600;
+        }
+
+        h2 {
+            font-size: 1.4rem;
+            margin: 25px 0 15px 0;
+            color: var(--color-text);
+        }
+
+        .card {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 20px;
+            margin-bottom: 20px;
+        }
+
+        .btn {
+            display: inline-block;
+            padding: 10px 20px;
+            border-radius: 6px;
+            font-weight: 600;
+            text-decoration: none;
+            cursor: pointer;
+            border: none;
+            transition: background 0.2s;
+            font-size: 0.9rem;
+        }
+
+        .btn-primary {
+            background-color: var(--color-primary);
+            color: white;
+        }
+
+        .btn-primary:hover {
+            background-color: #7c3aed;
+        }
+
+        .btn-secondary {
+            background-color: var(--color-secondary);
+            color: #000;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+
+        th,
+        td {
+            text-align: left;
+            padding: 15px;
+            border-bottom: 1px solid var(--border-color);
+        }
+
+        th {
+            color: var(--color-muted);
+            font-weight: 600;
+            font-size: 0.85rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        tr:last-child td {
+            border-bottom: none;
+        }
+
+        tr:hover {
+            background-color: rgba(255, 255, 255, 0.02);
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 3px 8px;
+            border-radius: 4px;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+
+        .badge-cf {
+            background-color: rgba(245, 158, 11, 0.2);
+            color: #fbbf24;
+            border: 1px solid rgba(245, 158, 11, 0.3);
+        }
+
+        .badge-id {
+            background-color: rgba(148, 163, 184, 0.2);
+            color: #cbd5e1;
+        }
+
+        input[type="text"],
+        textarea,
+        select {
+            width: 100%;
+            padding: 10px 12px;
+            background-color: #050505;
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            color: white;
+            outline: none;
+            transition: border 0.2s;
+            font-family: 'Inter', sans-serif;
+        }
+
+        input[type="text"]:focus,
+        textarea:focus,
+        select:focus {
+            border-color: var(--color-primary);
+        }
+
+        input[type="file"] {
+            background-color: #050505;
+            padding: 10px;
+            border-radius: 6px;
+            border: 1px solid var(--border-color);
+            color: var(--color-muted);
+            cursor: pointer;
+        }
+
+        input[type="file"]::-webkit-file-upload-button {
+            background-color: var(--bg-hover);
+            color: var(--color-text);
+            border: 1px solid var(--border-color);
+            padding: 5px 10px;
+            border-radius: 4px;
+            margin-right: 10px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        input[type="file"]::-webkit-file-upload-button:hover {
+            background-color: var(--color-primary);
+            border-color: var(--color-primary);
+            color: white;
+        }
+
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+            margin-bottom: 30px;
+        }
+
+        .stat-card {
+            background: var(--bg-card);
+            padding: 20px;
+            border-radius: 8px;
+            border: 1px solid var(--border-color);
+        }
+
+        .stat-value {
+            font-size: 2rem;
+            font-weight: 700;
+            color: var(--color-text);
+            margin-bottom: 5px;
+        }
+
+        .stat-label {
+            color: var(--color-muted);
+            font-size: 0.9rem;
+        }
+
+        /* Switch Styling */
+        .switch {
+            position: relative;
+            display: inline-block;
+            width: 36px;
+            height: 20px;
+        }
+
+        .switch input {
+            opacity: 0;
+            width: 0;
+            height: 0;
+        }
+
+        .slider {
+            position: absolute;
+            cursor: pointer;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background-color: var(--bg-hover);
+            transition: .3s;
+            border-radius: 20px;
+        }
+
+        .slider:before {
+            position: absolute;
+            content: "";
+            height: 14px;
+            width: 14px;
+            left: 3px;
+            bottom: 3px;
+            background-color: white;
+            transition: .3s;
+            border-radius: 50%;
+        }
+
+        input:checked+.slider {
+            background-color: var(--color-primary);
+        }
+
+        input:checked+.slider:before {
+            transform: translateX(16px);
+        }
+    </style>
+    <script>
+        // Prevent FOUC / Jump
+        if (localStorage.getItem('sidebar-collapsed') === 'true') {
+            document.documentElement.classList.add('sidebar-collapsed');
+        }
+    </script>
+</head>
+
+<body>
+    <!-- Main Sidebar -->
+    <div class="sidebar" id="sidebar">
+        <!-- Scanlines (Sidebar Only) -->
+        <div class="scanline-container">
+            <div class="scanline-overlay"></div>
+            <div class="scanline-line"></div>
+        </div>
+
+        <div class="logo">
+            <!-- SVG Logo (Full) -->
+            <svg viewBox="0 0 200 60" xmlns="http://www.w3.org/2000/svg">
+                <!-- xp in Purple (#8b5cf6) -->
+                <!-- x -->
+                <path d="M20,20 L40,40 M40,20 L20,40" stroke="#8b5cf6" stroke-width="4" fill="none"
+                    stroke-linecap="round" stroke-linejoin="round" style="filter: url(#shaky);" />
+                <!-- p -->
+                <path d="M50,20 L50,55 M50,25 C65,25 65,40 50,40" stroke="#8b5cf6" stroke-width="4" fill="none"
+                    stroke-linecap="round" stroke-linejoin="round" style="filter: url(#shaky);" />
+
+                <!-- farm in Green (#10b981) -->
+                <!-- f -->
+                <path d="M85,15 C85,10 95,10 95,15 M85,15 L85,50 M80,25 L95,25" stroke="#10b981" stroke-width="4"
+                    fill="none" stroke-linecap="round" stroke-linejoin="round" style="filter: url(#shaky);" />
+                <!-- a -->
+                <path d="M115,25 L110,35 L120,35 L115,25 M115,25 L105,50 M115,25 L125,50" stroke="#10b981"
+                    stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"
+                    style="filter: url(#shaky);" />
+                <!-- r -->
+                <path d="M135,50 L135,25 L145,25 C150,25 150,35 145,35 L135,35 M145,35 L155,50" stroke="#10b981"
+                    stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"
+                    style="filter: url(#shaky);" />
+                <!-- m -->
+                <path d="M165,50 L165,25 L172,35 L180,25 L180,50" stroke="#10b981" stroke-width="4" fill="none"
+                    stroke-linecap="round" stroke-linejoin="round" style="filter: url(#shaky);" />
+
+                <defs>
+                    <filter id="shaky">
+                        <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="2" result="noise" />
+                        <feDisplacementMap in="SourceGraphic" in2="noise" scale="3" />
+                    </filter>
+                </defs>
+            </svg>
+        </div>
+
+        <div class="nav-links">
+            <!-- Dashboard -->
+            <a href="/" class="nav-link {{if eq .Page `dashboard`}}active{{end}}" title="Dashboard">
+                <span class="full-text">Dashboard</span><span class="short-text">D</span>
+            </a>
+
+            <!-- Assets Dropdown -->
+            <details id="nav-assets" {{if eq .Page `assets`}}open{{end}}>
+                <summary title="Assets">
+                    <span class="full-text">Assets & Targets</span><span class="short-text">A</span>
+                </summary>
+                <div class="sub-menu">
+                    <a href="/assets" class="sub-link" style="color: var(--color-primary); font-weight: 600;">All
+                        Assets</a>
+                    {{range .SidebarAssets}}
+                    <details class="nested-details" id="nav-asset-{{.ID}}">
+                        <summary class="nested-summary">{{.Name}}</summary>
+                        <div class="sub-menu">
+                            <a href="/asset/{{.ID}}" class="sub-link"
+                                style="font-style: italic; font-weight: bold;">Overview</a>
+                            {{range .Targets}}
+                            <a href="/target/{{.ID}}"
+                                class="sub-link {{if $.Target}}{{if eq .ID $.Target.ID}}active{{end}}{{end}}">{{.Value}}</a>
+                            {{end}}
+                        </div>
+                    </details>
+                    {{end}}
+                </div>
+            </details>
+
+            <!-- Global Search -->
+            <a href="/search" class="nav-link {{if eq .Page `search`}}active{{end}}" title="Global Search">
+                <span class="full-text">Global Search</span><span class="short-text">GS</span>
+            </a>
+
+            <!-- Scan Graph -->
+            <a href="/graph" class="nav-link {{if eq .Page `graph`}}active{{end}}" title="Scan Graph">
+                <span class="full-text">Scan Graph</span><span class="short-text">SG</span>
+            </a>
+
+            <!-- Findings -->
+            <a href="/findings" class="nav-link {{if eq .Page `findings`}}active{{end}}" title="Findings">
+                <span class="full-text">Findings</span><span class="short-text">F</span>
+            </a>
+
+            <!-- Scan History -->
+            <a href="/history" class="nav-link {{if eq .Page `history`}}active{{end}}" title="Scan History">
+                <span class="full-text">Scan History</span><span class="short-text">SH</span>
+            </a>
+
+            <!-- Reports -->
+            <a href="/reports" class="nav-link {{if eq .Page `reports`}}active{{end}}" title="Reports">
+                <span class="full-text">Reports</span><span class="short-text">R</span>
+            </a>
+
+            <!-- Scan Planner -->
+            <a href="/planner" class="nav-link {{if eq .Page `planner`}}active{{end}}" title="Scan Planner">
+                <span class="full-text">Scan Planner</span><span class="short-text">SP</span>
+            </a>
+
+            <!-- AI Chat -->
+            <a href="/chat" class="nav-link {{if eq .Page `chat`}}active{{end}}" title="AI Assistant">
+                <span class="full-text">AI Chat</span><span class="short-text">AI</span>
+            </a>
+
+            <!-- Workers -->
+            <a href="/workers" class="nav-link {{if eq .Page `workers`}}active{{end}}" title="Workers">
+                <span class="full-text">Workers</span><span class="short-text">W</span>
+            </a>
+
+            <!-- Scheduled Scans -->
+            <a href="/schedules" class="nav-link {{if eq .Page `schedules`}}active{{end}}" title="Schedules">
+                <span class="full-text">Schedules</span><span class="short-text">SC</span>
+            </a>
+
+            <!-- Repo Scanner -->
+            <a href="/repos" class="nav-link {{if eq .Page `repos`}}active{{end}}" title="Repo Scanner">
+                <span class="full-text">Repo Scanner</span><span class="short-text">RS</span>
+            </a>
+
+            <!-- Overlord -->
+            <details id="nav-overlord" {{if eq .Page `overlord`}}open{{end}}>
+                <summary title="Overlord">
+                    <span class="full-text">Overlord</span><span class="short-text">O</span>
+                </summary>
+                <div class="sub-menu">
+                    <a href="/overlord" class="sub-link">Status</a>
+                    <a href="/overlord/binary" class="sub-link">Binary & Archive</a>
+                </div>
+            </details>
+
+            <!-- Separator -->
+            <hr style="border: 0; border-top: 1px solid var(--border-color); margin: 15px 0;">
+
+            <!-- Nuclei Templates -->
+            <a href="/nuclei" class="nav-link {{if eq .Page `nuclei`}}active{{end}}" title="Nuclei Templates">
+                <span class="full-text">Nuclei Templates</span><span class="short-text">NT</span>
+            </a>
+
+            <!-- Modules -->
+            <a href="/modules" class="nav-link {{if eq .Page `modules`}}active{{end}}" title="Modules">
+                <span class="full-text">Modules</span><span class="short-text">M</span>
+            </a>
+
+            <!-- Settings -->
+            <details id="nav-settings" {{if eq .Page `settings`}}open{{end}}>
+                <summary title="Settings">
+                    <span class="full-text">Settings</span><span class="short-text">S</span>
+                </summary>
+                <div class="sub-menu">
+                    <a href="/settings?tab=env" class="sub-link">Environment Variables</a>
+                    <a href="/settings?tab=notifications" class="sub-link">Notification Integration</a>
+                    <a href="/settings?tab=ai" class="sub-link">AI Provider</a>
+                    <a href="/settings?tab=security" class="sub-link">Access Control</a>
+                </div>
+            </details>
+
+            <!-- Logout (visible only when password is set) -->
+            <a href="#" class="nav-link" id="logout-btn" title="Logout" style="display:none;" onclick="doLogout()">
+                <span class="full-text">Logout</span><span class="short-text">→</span>
+            </a>
+        </div>
+
+        <div class="toggle-btn" onclick="toggleSidebar()">«</div>
+    </div>
+    <script>
+    // Show logout button only if a session cookie is present
+    if (document.cookie.includes('xpf_session')) {
+        const btn = document.getElementById('logout-btn');
+        if (btn) btn.style.display = '';
+    }
+    async function doLogout() {
+        await fetch('/api/auth/logout', {method:'POST'});
+        window.location.href = '/login';
+    }
+    </script>
+
+    <!-- Main Content -->
+    <div class="main-content">
+        {{template "content" .}}
+    </div>
+
+    <script>
+        // Persist Dropdown State
+        document.addEventListener("DOMContentLoaded", function () {
+            const details = document.querySelectorAll("details[id]");
+
+            details.forEach((el) => {
+                // Restore state
+                const id = el.id;
+                const state = localStorage.getItem("details-" + id);
+                if (state === "open") {
+                    el.setAttribute("open", "");
+                } else if (state === "closed") {
+                    el.removeAttribute("open");
+                }
+
+                // Save state on toggle
+                el.addEventListener("toggle", (e) => {
+                    if (el.open) {
+                        localStorage.setItem("details-" + id, "open");
+                    } else {
+                        localStorage.setItem("details-" + id, "closed");
+                    }
+                });
+            });
+
+            // Persist Sidebar Scroll
+            const sidebarNav = document.querySelector('.nav-links'); // Scroll is on .nav-links, not .sidebar
+            const scrollKey = 'sidebar-scroll-pos';
+            const savedScroll = localStorage.getItem(scrollKey);
+            if (savedScroll) {
+                sidebarNav.scrollTop = parseInt(savedScroll, 10);
+            }
+            sidebarNav.addEventListener('scroll', () => {
+                localStorage.setItem(scrollKey, sidebarNav.scrollTop);
+            });
+
+            // Highlight Active Link Logic (simple CSS check)
+
+            // Auto-expand sidebar on summary click
+            document.querySelectorAll('summary').forEach(s => {
+                s.addEventListener('click', (e) => {
+                    const html = document.documentElement;
+                    if (html.classList.contains('sidebar-collapsed')) {
+                        html.classList.remove('sidebar-collapsed');
+                        localStorage.setItem('sidebar-collapsed', 'false');
+                        const btn = document.querySelector('.toggle-btn');
+                        if (btn) btn.textContent = '«';
+
+                        // Ensure it stays open or opens
+                        const details = s.parentElement;
+                        if (details.open) {
+                            e.preventDefault(); // Keep it open if it was already "open" but hidden
+                        }
+                    }
+                });
+            });
+
+            // Set Check for button creation
+            const sb = document.querySelector('.sidebar'); // Ensure sidebar exists
+            if (localStorage.getItem('sidebar-collapsed') === 'true') {
+                // arrow already handled by CSS rotate, just need text content if we used text
+                // But for rotate we use CSS transform now.
+                // let's just make sure text is correct if we rely on it
+                const btn = document.querySelector('.toggle-btn');
+                if (btn) btn.textContent = '»';
+            }
+        });
+
+        function toggleSidebar() {
+            const html = document.documentElement;
+            html.classList.toggle('sidebar-collapsed');
+            const isCollapsed = html.classList.contains('sidebar-collapsed');
+            localStorage.setItem('sidebar-collapsed', isCollapsed);
+
+            // Adjust toggle button arrow
+            const btn = document.querySelector('.toggle-btn');
+            btn.textContent = isCollapsed ? '»' : '«';
+        }
+    </script>
+</body>
+
+</html>

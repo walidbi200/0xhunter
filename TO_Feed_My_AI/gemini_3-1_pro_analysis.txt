@@ -1,0 +1,548 @@
+## SECTION 1 — Agent architecture
+
+### 1.1 Fresh-context agent spawning
+**Decepticon Pattern Cited**: The `Ralph` loop (in `loop.py`) reads `opplan.json`, builds a prompt with only relevant findings, and spawns a fresh `recon` agent via `create_agent()` without accumulating full chat history.
+
+To fix `0xHunter`'s accumulating context problem, `agent.py` must adopt a dispatcher loop that restricts payload state. 
+
+```python
+FILE: 0xhunter/agent.py
+FUNCTION: AgentDispatcher.run_hunt_loop
+CHANGE: Restructure the ReAct loop to spawn temporary sub-agents (recon, exploit, report) per objective with strict, fresh contexts, replacing single global conversation state.
+CODE:
+class AgentDispatcher:
+    def __init__(self):
+        self.state = {"objectives": [], "completed": [], "global_findings_summary": ""}
+        
+    def run_hunt_loop(self, plan):
+        self.state["objectives"] = plan.objectives
+        
+        while self.state["objectives"]:
+            current_objective = self.state["objectives"].pop(0)
+            
+            # Spawn fresh agent with exact context needed (no previous chat history)
+            sub_agent_context = {
+                "objective": current_objective,
+                "summary_of_past": self.state["global_findings_summary"]
+            }
+            
+            # Route to model based on task (LiteLLM routing conceptualized)
+            specialist = self._spawn_specialist(current_objective.task_type)
+            result = specialist.execute(sub_agent_context)
+            
+            if result.status == "PASSED":
+                self.state["completed"].append(current_objective)
+                self._update_global_summary(result.findings)
+            elif result.status == "BLOCKED":
+                self._handle_blocked_objective(current_objective, result.reason)
+```
+
+### 1.2 Interactive tool sessions (tmux wrapper)
+**Decepticon Pattern Cited**: `DockerSandbox` in `backends/docker_sandbox.py` manages named `tmux` sessions, uses PS1 polling to detect command completion, and implements a 10s stall detection.
+
+```python
+FILE: 0xhunter/tools/interactive_wrapper.py (New File to replace subprocess calls)
+FUNCTION: TmuxSession.run_and_wait
+CHANGE: Introduce a `TmuxSession` wrapper used by `nuclei.py`, `sqlmap.py`, and `katana.py` to handle prompts, stall detection, and strip ANSI/JSON correctly. 
+CODE:
+import subprocess
+import time
+import re
+
+class TmuxSession:
+    def __init__(self, session_name="0xhunter_tool"):
+        self.session_name = session_name
+        subprocess.run(["tmux", "new-session", "-d", "-s", self.session_name], check=True)
+
+    def send_wait(self, command, prompt_patterns=None, timeout=300, stall_limit=10):
+        # execute tool inside the tmux pane
+        subprocess.run(["tmux", "send-keys", "-t", self.session_name, command, "ENTER"], check=True)
+        
+        last_output = ""
+        stall_counter = 0
+        
+        for _ in range(timeout):
+            time.sleep(1)
+            # Capture tmux pane
+            result = subprocess.run(["tmux", "capture-pane", "-pt", self.session_name], capture_output=True, text=True)
+            current_output = result.stdout
+            
+            if current_output == last_output:
+                stall_counter += 1
+            else:
+                stall_counter = 0
+                last_output = current_output
+                
+            # Check for shell completion or specific interactive prompts (e.g., sqlmap [Y/n])
+            if prompt_patterns:
+                for label, pattern in prompt_patterns.items():
+                    if re.search(pattern, current_output):
+                        return {"status": "prompt", "label": label, "output": current_output}
+                        
+            if stall_counter >= stall_limit:
+                # Stall detected (process hangs or demands input we missed)
+                return {"status": "stalled", "output": current_output}
+                
+            # Naive PS1 check for command complete
+            if current_output.endswith("$ ") or current_output.endswith("# "):
+                # Strip nuclei startup banner noise based on regex / JSON parse limit
+                clean_out = self._strip_banner_noise(current_output)
+                return {"status": "complete", "output": clean_out}
+
+    def _strip_banner_noise(self, raw_output):
+        # Fixes nuclei line count bug by extracting ONLY valid JSON output blobs
+        json_lines = [line for line in raw_output.split("\n") if line.startswith("{") and "template-id" in line]
+        return "\n".join(json_lines)
+
+    def teardown(self):
+        subprocess.run(["tmux", "kill-session", "-t", self.session_name])
+```
+
+### 1.3 Skill system with MITRE tagging
+**Decepticon Pattern Cited**: Skills loaded via markdown files with YAML frontmatter `name` and `description` to allow progressive disclosure before lazy-loading the full payload.
+
+```python
+FILE: 0xhunter/brain.py
+FUNCTION: SkillLoader.get_skills_for_objective
+CHANGE: Load skill headers natively so `brain.py` maps capabilities to MITRE AT&CK tagging without polluting system context with full tool code until needed.
+CODE:
+import yaml
+import os
+
+class SkillSystem:
+    def __init__(self, skills_dir="skills/"):
+        self.skills_dir = skills_dir
+        self.skill_index = self._build_index()
+
+    def _build_index(self):
+        index = {}
+        for filename in os.listdir(self.skills_dir):
+            if filename.endswith(".md"):
+                with open(os.path.join(self.skills_dir, filename), "r") as f:
+                    content = f.read()
+                    # Parse YAML frontmatter
+                    if content.startswith("---"):
+                        _, frontmatter, _ = content.split("---", 2)
+                        meta = yaml.safe_load(frontmatter)
+                        index[meta["id"]] = {
+                            "description": meta["description"],
+                            "mitre_tactics": meta.get("mitre_tactics", []),
+                            "file": filename
+                        }
+        return index
+
+    def get_skills_for_objective(self, tactic_needed):
+        """Returns only descriptions for the LLM prompt (Progressive Disclosure)"""
+        relevant = {}
+        for skill_id, meta in self.skill_index.items():
+            if tactic_needed in meta.get("mitre_tactics", []):
+                relevant[skill_id] = meta["description"]
+        return relevant
+
+    def load_skill_payload(self, skill_id):
+        # Loaded on-demand when actually needed by tool
+        with open(os.path.join(self.skills_dir, self.skill_index[skill_id]["file"])) as f:
+            return f.read()
+```
+
+### 1.4 RoE scope guard
+**Decepticon Pattern Cited**: RoE logic enforcement explicitly checked every iteration before bash commands fire.
+
+```python
+FILE: 0xhunter/agent.py
+FUNCTION: ToolDispatcher.execute_action
+CHANGE: Inject an out-of-band Scope Check verifier immediately before tool dispatching.
+CODE:
+class ToolDispatcher:
+    def __init__(self, roe_config):
+        self.scope = roe_config.get("in_scope", [])
+        self.out_of_scope = roe_config.get("out_of_scope", [])
+
+    def verify_roe(self, target):
+        """Pre-execution hook injected into the agent iteration loop"""
+        for oos in self.out_of_scope:
+            if oos in target:
+                raise PermissionError(f"RoE Violation: Target {target} is strictly out of scope.")
+        
+        # Must match at least one wildcard/domain scope constraint
+        if not any(target.endswith(allowed.replace("*.","")) or target == allowed for allowed in self.scope):
+            raise PermissionError(f"RoE Violation: Target {target} does not fall within authorized scope.")
+            
+        return True
+
+    def execute_action(self, tool_name, target, args):
+        self.verify_roe(target) # Fires before EVERY invocation
+        # ... proceed to tool execution
+```
+
+## SECTION 2 — Orchestration
+
+### 2.1 Naabu integration
+**XPFarm Pattern Cited**: `internal/modules/` where Naabu runs via goroutines and output is explicitly resolved into open ports before triggering dependent tools like `httpx` or `nuclei`.
+
+```python
+FILE: 0xhunter/tools/naabu.py (New File)
+FUNCTION: NaabuScanner.run
+CHANGE: Implement a naabu wrapper that produces standardized JSON output, to be placed within the recon DAG queue.
+CODE:
+import json
+from tools.interactive_wrapper import TmuxSession
+
+class NaabuScanner:
+    def __init__(self, rate_limit="1000"):
+        self.rate_limit = rate_limit
+
+    def run(self, target):
+        session = TmuxSession(f"naabu_{target}")
+        cmd = f"naabu -host {target} -rate {self.rate_limit} -json -silent"
+        
+        result = session.send_wait(cmd)
+        session.teardown()
+        
+        ports = []
+        if result["status"] == "complete":
+            for line in result["output"].strip().split("\n"):
+                if line:
+                    data = json.loads(line)
+                    ports.append({
+                        "ip": data.get("ip"),
+                        "port": data.get("port"),
+                        "protocol": data.get("protocol", "tcp")
+                    })
+        return ports
+```
+
+### 2.2 CVEMap integration
+**XPFarm Pattern Cited**: CVEMap runs based on detected products and feeds vulnerabilities into the normalization stream. Used directly for identifying known CVE profiles contextually.
+
+```python
+FILE: 0xhunter/tools/cvemap.py (New File)
+FUNCTION: CVEMapLookup.query
+CHANGE: Wrapper for querying CVEMap by specific CPE or Product/Version.
+CODE:
+import subprocess
+import json
+
+class CVEMapLookup:
+    def query(self, product, version=None):
+        cmd = ["cvemap", "-product", product, "-json", "-silent"]
+        if version:
+            cmd.extend(["-version", version])
+            
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        cve_list = []
+        for line in result.stdout.split("\n"):
+            if line:
+                try:
+                    cve_list.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+        return cve_list
+```
+
+### 2.3 Finding normalization engine
+**XPFarm Pattern Cited**: 11-table domain model SQLite tracking (`Asset` -> `Target` -> `Vulnerability`, merged with `CVE` -> `EPSS` & `KEV`).
+
+```python
+FILE: 0xhunter/recon_adapter.py
+FUNCTION: NormalizationEngine.process_raw_finding
+CHANGE: Transition raw nuclei output strings to a strictly typed `Finding` dataclass enriched with CVSS, EPSS, and KEV catalog indicators using SHA-256 fingerprint deduplication.
+CODE:
+from dataclasses import dataclass
+import hashlib
+
+@dataclass
+class Finding:
+    id_hash: str
+    tool_source: str
+    target: str
+    vulnerability_name: str
+    severity: str
+    raw_output: str
+    cvss_score: float = 0.0
+    epss_score: float = 0.0
+    in_kev: bool = False
+
+class NormalizationEngine:
+    def __init__(self, epss_client, kev_client):
+        self.epss = epss_client
+        self.kev = kev_client
+
+    def process_raw_finding(self, tool, target, payload: dict) -> Finding:
+        # Create SHA-256 deduplication fingerprint per finding location
+        vuln_name = payload.get("info", {}).get("name", "Unknown")
+        cve_id = payload.get("info", {}).get("classification", {}).get("cve-id", [""])[0]
+        
+        fingerprint = hashlib.sha256(f"{target}_{vuln_name}_{cve_id}".encode()).hexdigest()
+        
+        finding = Finding(
+            id_hash=fingerprint,
+            tool_source=tool,
+            target=target,
+            vulnerability_name=vuln_name,
+            severity=payload.get("info", {}).get("severity", "info"),
+            raw_output=payload
+        )
+        
+        if cve_id:
+            # Enrichment
+            finding.epss_score = self.epss.get_score(cve_id)
+            finding.in_kev = self.kev.is_cataloged(cve_id)
+            
+        return finding
+```
+
+### 2.4 Rate-limit-aware concurrent scanning
+**XPFarm Pattern Cited**: Go worker channel pool distribution.
+**Decepticon Pattern Cited**: LiteLLM fallback rate-limit routing.
+
+```python
+FILE: 0xhunter/agent.py
+FUNCTION: ConcurrentDispatcher._token_bucket_execute
+CHANGE: Modify the tool dispatcher to process a queue of sub-targets using an async Token Bucket to strictly respect concurrent execution limits per-domain without missing prompts.
+CODE:
+import asyncio
+import time
+
+class ConcurrentDispatcher:
+    def __init__(self, concurrency_limit=5, tokens_per_sec=10):
+        self.semaphore = asyncio.Semaphore(concurrency_limit)
+        self.tokens = tokens_per_sec
+        self.last_refill = time.time()
+        
+    async def _consume_token(self):
+        # Token bucket logic
+        now = time.time()
+        if now - self.last_refill > 1.0:
+            self.tokens = 10
+            self.last_refill = now
+            
+        while self.tokens <= 0:
+            await asyncio.sleep(0.1)
+            now = time.time()
+            if now - self.last_refill > 1.0:
+                self.tokens = 10
+                self.last_refill = now
+                
+        self.tokens -= 1
+
+    async def execute_task(self, tool_executor_func, *args):
+        await self._consume_token()
+        async with self.semaphore:
+            # Execute tool (which wraps TmuxSession synchronously in threads or via async wrappers)
+            return await asyncio.to_thread(tool_executor_func, *args)
+```
+
+## SECTION 3 — Brain and triage
+
+### 3.1 7-Question Gate with Confidence Scores
+```python
+FILE: 0xhunter/brain.py
+FUNCTION: TriageBrain.evaluate_finding
+CHANGE: Instead of boolean yes/no, assign weighted values to the 7 questions resulting in a normalized `ConfidenceScore` (0.0 to 1.0).
+CODE:
+class TriageBrain:
+    def __init__(self):
+        # 7-Question Weights array
+        self.weights = {
+            "is_actionable": 0.20,
+            "has_reproduction_steps": 0.15,
+            "in_kev_catalog": 0.20,
+            "high_epss": 0.10,
+            "confirms_state_change": 0.20, # E.g., not blind, actually threw error
+            "not_default_config": 0.05,
+            "bypasses_auth": 0.10
+        }
+
+    def evaluate_finding(self, agent_assessment: dict, finding) -> float:
+        score = 0.0
+        
+        # Answers provided via agent prompt evaluation mapped against weighted criteria
+        for key, weight in self.weights.items():
+            if agent_assessment.get(key, False):
+                score += weight
+                
+        # Confidence Threshold Output
+        if score >= 0.85:
+            self._trigger_auto_poc(finding)  # Auto-PoC Generation
+        elif score >= 0.50:
+            self._queue_for_human(finding)   # Manual Review
+        else:
+            self._discard_finding(finding)   # Discard
+            
+        return score
+```
+
+### 3.2 Automated PoC generation
+```python
+FILE: 0xhunter/brain.py
+FUNCTION: TriageBrain._trigger_auto_poc
+CHANGE: If finding >0.85 confidence, craft a repeatable PoC. Explicitly target specific vuln classes (SQLi, XSS, SSRF). Reject memory corruption auto-PoCs.
+CODE:
+    def _trigger_auto_poc(self, finding):
+        # Limit auto-PoC to reliable web vectors
+        auto_poc_classes = ["SQL Injection", "Cross-Site Scripting", "SSRF", "LFI", "Information Disclosure"]
+        
+        if finding.vulnerability_name not in auto_poc_classes:
+            return {"status": "requires_human_verification", "reason": "Vuln class too volatile for safe auto-PoC."}
+            
+        if finding.vulnerability_name == "SQL Injection":
+            # Generate safe payload: `SELECT @@version` or similar non-destructive queries via Sqlmap
+            poc_cmd = f"sqlmap -u '{finding.target}' --batch --banner"
+            poc_result = TmuxSession().send_wait(poc_cmd)
+            
+            return {
+                "poc_command": poc_cmd,
+                "reproduction_evidence": poc_result["output"]
+            }
+```
+
+### 3.3 Loop detector upgrade
+**Decepticon Pattern Cited**: Heuristics are replaced with the Orchestrator responding explicitly to `PASSED/BLOCKED` iteration signals, terminating state loops permanently.
+
+```python
+FILE: 0xhunter/loop_detector.py
+FUNCTION: LoopDetectorState.transition
+CHANGE: Move from repetitive heuristics string matching to an objective-state lifecycle manager.
+CODE:
+class State(str, Enum):
+    IDLE = "IDLE"
+    SCANNING = "SCANNING"
+    EXPLOITING = "EXPLOITING"
+    HALTED = "HALTED"
+    
+class LoopDetectorState:
+    def __init__(self):
+        self.current_state = State.IDLE
+        self.attempts = 0
+        self.max_attempts = 3
+        
+    def transition(self, signal: str, reason: str = ""):
+        if signal == "BLOCKED":
+            self.attempts += 1
+            if self.attempts >= self.max_attempts:
+                # Force State break rather than wiping agent memory and trying again identically
+                self.current_state = State.HALTED
+                return {"action": "fail_objective", "message": f"Halting objective. {reason}"}
+            else:
+                return {"action": "pivot", "message": "Trying alternate tooling vector based on failure."}
+                
+        elif signal == "PASSED":
+            self.attempts = 0
+            self.current_state = State.IDLE
+            return {"action": "proceed", "message": "Objective completed."}
+```
+
+## SECTION 4 — Memory
+
+### 4.1 HackerOne MCP — cross-hunt pattern memory
+```python
+FILE: 0xhunter/memory/pattern_db.py
+FUNCTION: CrossHuntMemory
+CHANGE: Expand pattern SQLite scheme to incorporate fields mapping specifically to MCP-driven HackerOne contexts (technology matches, severity distributions).
+CODE:
+import sqlite3
+
+class CrossHuntMemory:
+    def __init__(self, db_path="memory.db"):
+        self.conn = sqlite3.connect(db_path)
+        self.cursor = self.conn.cursor()
+        
+        # New Schema additions
+        self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS pattern_memory (
+                id INTEGER PRIMARY KEY,
+                target_tech_stack TEXT,
+                vulnerability_class TEXT,
+                hackerone_report_id TEXT,
+                successful_payload TEXT,
+                remediation_bypass_notes TEXT
+            )
+        ''')
+        self.conn.commit()
+
+    def query_h1_context(self, current_tech_stack):
+        """Brain.py invokes this during planning when identical tech maps are identified."""
+        self.cursor.execute('''
+            SELECT vulnerability_class, successful_payload 
+            FROM pattern_memory 
+            WHERE target_tech_stack LIKE ?
+        ''', (f"%{current_tech_stack}%",))
+        return self.cursor.fetchall()
+```
+
+### 4.2 Findings graph (lightweight scan graph)
+**XPFarm Pattern Cited**: The scan graph schema: Asset → Target → Service → Tech → Vuln → Exploit. 
+
+```python
+FILE: 0xhunter/memory/scan_graph.py (New File)
+FUNCTION: ScanGraphDB.setup_db
+CHANGE: Establish a lightweight recursive dependency DAG in SQLite to allow complex relation queries like "Services with KEV vulns".
+CODE:
+class ScanGraphDB:
+    def __init__(self, db_path="scan_graph.db"):
+        self.conn = sqlite3.connect(db_path)
+        self.setup_db()
+        
+    def setup_db(self):
+        schema = '''
+        CREATE TABLE nodes (
+            id TEXT PRIMARY KEY,
+            type TEXT, -- 'asset', 'service', 'vuln', 'exploit'
+            name TEXT,
+            metadata JSON
+        );
+        CREATE TABLE edges (
+            source_id TEXT,
+            target_id TEXT,
+            relationship TEXT, -- 'HOSTS', 'RUNS', 'HAS_VULN', 'EXPLOITABLE_BY'
+            FOREIGN KEY(source_id) REFERENCES nodes(id),
+            FOREIGN KEY(target_id) REFERENCES nodes(id)
+        );
+        '''
+        self.conn.executescript(schema)
+        
+    def get_kev_confirmed_services(self):
+        """Query: All services containing KEV-confirmed vulns"""
+        query = '''
+        SELECT s.name as service, v.name as vuln
+        FROM nodes s
+        JOIN edges e ON s.id = e.source_id AND e.relationship = 'HAS_VULN'
+        JOIN nodes v ON e.target_id = v.id AND v.type = 'vuln'
+        WHERE json_extract(v.metadata, '$.in_kev') = 1;
+        '''
+        return self.conn.execute(query).fetchall()
+
+    def get_reachable_exploits(self, asset_id):
+        """Query: All exploitable paths from a recon asset"""
+        query = '''
+        SELECT x.name as exploit_path
+        FROM nodes a
+        JOIN edges e1 ON a.id = e1.source_id AND e1.relationship = 'HOSTS'
+        JOIN nodes s ON e1.target_id = s.id
+        JOIN edges e2 ON s.id = e2.source_id AND e2.relationship = 'HAS_VULN'
+        JOIN nodes v ON e2.target_id = v.id
+        JOIN edges e3 ON v.id = e3.source_id AND e3.relationship = 'EXPLOITABLE_BY'
+        JOIN nodes x ON e3.target_id = x.id
+        WHERE a.id = ?;
+        '''
+        return self.conn.execute(query, (asset_id,)).fetchall()
+```
+
+## PRIORITY MATRIX
+
+| Change | File(s) | Effort | Impact | Do First? |
+|--------|---------|--------|--------|-----------|
+| Fresh-context agent spawning | `agent.py` | L | H | Y |
+| Finding normalization engine | `recon_adapter.py` | M | H | Y |
+| Interactive tool sessions (tmux) | `tools/interactive_wrapper.py`, `nuclei.py`, `sqlmap.py`, `katana.py` | L | H | Y |
+| Loop detector state machine upgrade | `loop_detector.py` | S | M | N |
+| 7-Question Gate w/ Confidence | `brain.py` | S | M | N |
+| Scan graph schema & queries | `memory/scan_graph.py` | M | M | N |
+| Naabu integration | `tools/naabu.py`, `agent.py` | S | M | N |
+| CVEMap integration | `tools/cvemap.py`, `recon_adapter.py` | S | M | N |
+| Auto-PoC generation | `brain.py` | L | L | N |
+| MITRE skill tagging | `brain.py`, `skills/` | M | L | N |
+| HackerOne cross-hunt memory | `memory/pattern_db.py` | S | M | N |
+| Rate-limit concurrent dispatcher | `agent.py` | S | M | N |
+| RoE pre-hook guard | `agent.py` | S | H | Y |
